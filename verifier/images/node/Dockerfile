@@ -3,7 +3,7 @@
 # verifier/ directory as the context:
 #   docker build -f verifier/images/node/Dockerfile verifier/
 # The base is pinned by the digest of the multi-arch index (amd64 and arm64).
-FROM node:24-trixie-slim@sha256:54f84b4cf8432b21aaffd5d3ce8d41e12cea0d10d33c09d2f3c9879d49d6b446
+FROM node:26-trixie-slim@sha256:abe7e5a82b61a8ef67b315b85497c9e65173387ccf2f4a029248184b8e020be5
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
