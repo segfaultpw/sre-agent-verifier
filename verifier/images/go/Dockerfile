@@ -6,7 +6,7 @@
 # patches arriving. The toolchain must be Go 1.26.10 or later (the release that fixes the Go
 # standard library advisories the scan reported against the earlier 1.26 patch releases);
 # verifier/test/contract.sh fails the build of this image when `go version` is older.
-FROM golang:1.26-trixie@sha256:a050dcceee6eb9bf110151662dfac7662f3bec40927c7dee48731e3d92083d42
+FROM golang:1.27-trixie@sha256:430985542100b871e108ccc00e8dcc5eef08ca14ee5825e98ebf563d8ffec4ee
 
 ENV DEBIAN_FRONTEND=noninteractive
 # The Debian security archive publishes fixes (linux-libc-dev, CVE-2026-99083 and a run of kernel
