@@ -3,7 +3,7 @@
 # own wrapper). Build with the verifier/ directory as the context:
 #   docker build -f verifier/images/java/Dockerfile verifier/
 # The base is pinned by the digest of the multi-arch index (amd64 and arm64).
-FROM maven:3-eclipse-temurin-21@sha256:d49bca545509b98965a808175862337dfdd24e1a8a4b11005cc8ce0578e52e8c
+FROM maven:3-eclipse-temurin-21@sha256:f730a52ec8fe6a7d1de467e7e06f5dc002691ef6c631ef6b7fb166f56b6e1ba2
 
 ENV DEBIAN_FRONTEND=noninteractive
 # The Ubuntu base ships Canonical's pebble service manager at /usr/bin/pebble, a Go binary no

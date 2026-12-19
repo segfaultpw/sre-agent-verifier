@@ -6,10 +6,14 @@
 # the weekly refresh (verifier/refresh-bases.sh) and Dependabot can move it. The
 # platform's own builder uses hexpm/elixir, whose tags name a dated build and never move;
 # that is why this image does not. Same Elixir and OTP major as the platform builds with.
-FROM elixir:1.20.4-otp-29-slim@sha256:5a0b4f07258208e101486b4bf6d55b7a194622fd10bf6c352602de7a37805637
+FROM elixir:1.20.4-otp-29-slim@sha256:6245171c91cf90808437f203f22856738d0095d310f4f9030219e53111823ff8
 
 ENV DEBIAN_FRONTEND=noninteractive
+# The Debian security archive publishes fixes (libzstd1, login.defs and passwd, zlib1g, and others
+# as they come) before the base image is rebuilt, and the gate blocks every fixable HIGH, so the
+# installed packages are brought up to the archive's current ones before the tools are added.
 RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
  && apt-get install -y --no-install-recommends bash ca-certificates curl git jq util-linux coreutils build-essential \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --create-home --uid 10001 --shell /bin/bash sandbox \

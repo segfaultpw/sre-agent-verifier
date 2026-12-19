@@ -3,9 +3,9 @@
 # context:
 #   docker build -f verifier/images/php/Dockerfile verifier/
 # Both bases are pinned by the digest of their multi-arch index (amd64 and arm64).
-FROM composer:2@sha256:4ed71c38c6d788eb4e4e3747b5332f5b40d5b5a6fcadd5062a1a70986a118e0a AS composer
+FROM composer:2@sha256:d301f89c4b4af25be5c735b80cac42e3caaa06c638006b10fa81ab39c4d92646 AS composer
 
-FROM php:8.5-cli-trixie@sha256:9236fd373d3bcda0659cf94838a744bd79791419292958963f8c6b34a0071554
+FROM php:8.5-cli-trixie@sha256:7314365b49ca117beb75e50178b7e84d90765e6ec529868c172a41141c6e29da
 
 ENV DEBIAN_FRONTEND=noninteractive
 # The Debian security archive publishes fixes (linux-libc-dev, CVE-2026-99083 and a run of kernel

@@ -2,10 +2,14 @@
 # Verifier image: Python. Build with the verifier/ directory as the context:
 #   docker build -f verifier/images/python/Dockerfile verifier/
 # The base is pinned by the digest of the multi-arch index (amd64 and arm64).
-FROM python:3.14-slim-trixie@sha256:930e1abba7c4e8f96ed93e8012c35d174d7732752731bbd5e8e757d7ec6f3966
+FROM python:3.14-slim-trixie@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
 
 ENV DEBIAN_FRONTEND=noninteractive
+# The Debian security archive publishes fixes (libzstd1, login.defs and passwd, zlib1g, and others
+# as they come) before the base image is rebuilt, and the gate blocks every fixable HIGH, so the
+# installed packages are brought up to the archive's current ones before the tools are added.
 RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends \
  && apt-get install -y --no-install-recommends bash ca-certificates curl git jq util-linux coreutils build-essential \
  && rm -rf /var/lib/apt/lists/* \
  && useradd --create-home --uid 10001 --shell /bin/bash sandbox \
