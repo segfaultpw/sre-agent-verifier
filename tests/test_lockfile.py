@@ -14,7 +14,7 @@ import base64
 import json
 import os
 
-from lockfile_support import LOCKFILE_PATH, LockfileCase, fixtures, go_sum, npm_lock
+from lockfile_support import LOCKFILE_PATH, LockfileCase, fixtures, go_mod, go_sum, npm_lock
 from session_support import SESSION_PATH, git, runner_tools
 
 FIXTURES = fixtures()
@@ -30,9 +30,12 @@ class CommandTableTest(LockfileCase):
         self.assertEqual(report["status"], "ok", json.dumps(report)[:1500])
         self.assertEqual(sorted(report), ["excerpt", "files", "runner", "schema", "status"])
         self.assertEqual(report["schema"], 1)
-        self.assertEqual(report["runner"], {"runtime": "node", "version": 5})
-        self.assertEqual([f["path"] for f in report["files"]], [self.path_of(fx, fx["lock"])], "only what changed, only the lockfile here")
+        self.assertEqual(report["runner"], 5, "the platform's reader takes the number")
+        changed = [self.path_of(fx, fx["lock"])] + ([self.path_of(fx, fx["manifest"])] if "manifest_after" in fx else [])
+        self.assertEqual([f["path"] for f in report["files"]], changed, "only what changed")
         self.assertEqual(self.file_of(report, self.path_of(fx, fx["lock"])), fx["after"])
+        if "manifest_after" in fx:
+            self.assertEqual(self.file_of(report, self.path_of(fx, fx["manifest"])), fx["manifest_after"])
         self.assertIn("progress of %s" % fx["tool"], report["excerpt"])
         self.assertEqual(self.calls(fx["tool"]), fx["calls"])
         for n in range(1, len(fx["calls"]) + 1):
@@ -60,14 +63,18 @@ class CommandTableTest(LockfileCase):
         raw = (self.results / "result.json").read_text()
         self.assertEqual(raw.strip().count("\n"), 0, "compact JSON")
 
-    def test_which_packages_are_the_manifests_own_is_read_from_all_three_dependency_tables(self):
+    def test_which_packages_are_the_manifests_own_is_read_from_every_table_that_names_a_dependency(self):
         install = ["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund", "--", "leaf@1.2.0"]
         uninstall = ["uninstall", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund", "--", "leaf"]
         for text, calls in (
             ('{"dependencies": {"leaf": "^1.0.0"}}\n', [install]),
             ('{"devDependencies": {"leaf": "^1.0.0"}}\n', [install]),
             ('{"optionalDependencies": {"leaf": "^1.0.0"}}\n', [install]),
-            ('{"peerDependencies": {"leaf": "^1.0.0"}}\n', [install, uninstall]),
+            ('{"peerDependencies": {"leaf": "^1.0.0"}}\n', [install]),
+            ('{"bundleDependencies": ["leaf"]}\n', [install]),
+            ('{"bundledDependencies": ["other", "leaf"]}\n', [install]),
+            ('{"bundleDependencies": true}\n', [install, uninstall]),
+            ('{"bundleDependencies": ["leaf-extra"], "peerDependencies": []}\n', [install, uninstall]),
             ('{"dependencies": {"leaf-extra": "^1.0.0"}, "devDependencies": []}\n', [install, uninstall]),
             ('{"dependencies": {"a leaf b": "^1.0.0", "x\\ny leaf": "^1"}}\n', [install, uninstall]),
             ("this is not json\n", [install]),
@@ -103,7 +110,7 @@ class CommandTableTest(LockfileCase):
             with self.subTest(row=name):
                 self.setUp()
                 fx = FIXTURES[name]
-                self.commit_fixture(fx, before=fx["after"])
+                self.commit_fixture(fx, already=True)
                 platform, done = self.run_lockfile(fx, mode="none")
                 self.assertRunnerOk(done)
                 report = self.report(platform)
@@ -131,15 +138,15 @@ class VersionCheckTest(LockfileCase):
 
     def test_a_tool_that_writes_another_version_is_a_failure_too(self):
         wrong = {
-            "npm": npm_lock("1.1.0"),
-            "go": go_sum("1.1.0"),
+            "npm": dict(after=npm_lock("1.1.0")),
+            "go": dict(manifest_after=go_sum("1.1.0")),
         }
-        for name, content in wrong.items():
+        for name, change in wrong.items():
             with self.subTest(row=name):
                 self.setUp()
                 fx = FIXTURES[name]
                 self.commit_fixture(fx)
-                platform, done = self.run_lockfile(fx, after=content)
+                platform, done = self.run_lockfile(fx, **change)
                 self.assertRunnerOk(done)
                 report = self.report(platform)
                 self.assertEqual(report["status"], "failed")
@@ -183,8 +190,8 @@ class VersionCheckTest(LockfileCase):
         self.assertRunnerOk(done)
         self.assertEqual(self.report(platform)["status"], "ok")
 
-    def test_a_go_module_that_go_sum_lists_only_by_its_go_mod_hash_is_named_all_the_same(self):
-        fx = dict(FIXTURES["go"], after="example.com/leaf v1.2.0/go.mod h1:bbb=\nexample.com/other v1.0.0 h1:ccc=\n")
+    def test_a_go_module_that_go_sum_lists_only_by_its_go_mod_hash_is_named_all_the_same(self):  # the platform keys Go by go.mod
+        fx = dict(FIXTURES["go"], manifest_after="example.com/leaf v1.2.0/go.mod h1:bbb=\nexample.com/other v1.0.0 h1:ccc=\n")
         self.commit_fixture(fx)
         platform, done = self.run_lockfile(fx)
         self.assertRunnerOk(done)
@@ -194,12 +201,76 @@ class VersionCheckTest(LockfileCase):
         for version, listed in (("v1.2.0", "1.2.0"), ("0.0.0-20200101000000-abcdefabcdef", "0.0.0-20200101000000-abcdefabcdef"), ("2.0.0+incompatible", "2.0.0+incompatible")):
             with self.subTest(version=version):
                 self.setUp()
-                fx = dict(FIXTURES["go"], updates=[("example.com/leaf", version)], after=go_sum(listed))
+                fx = dict(FIXTURES["go"], updates=[("example.com/leaf", version)], after=go_mod(listed), manifest_after=go_sum(listed))
                 self.commit_fixture(fx)
                 platform, done = self.run_lockfile(fx)
                 self.assertRunnerOk(done)
                 self.assertEqual(self.report(platform)["status"], "ok", json.dumps(self.report(platform))[:600])
                 self.assertEqual(self.calls("go")[0], ["get", "--", "example.com/leaf@v%s" % listed])
+
+
+class VersionCheckIsBoundedTest(LockfileCase):
+    """What happens after the tool is held to the run's clock and is fast: the check reads a lockfile once, however
+    many packages were asked for (a bash loop that read the whole file for each name took minutes)."""
+
+    UPDATES = [("up%d" % n, "2.0.0") for n in range(50)]
+
+    def after_the_clone(self, platform):
+        """Seconds from the end-of-clone message to the result: the tool (a stand-in here) and everything after it."""
+        end_of_clone = [e for e in platform.requests("PUT") if e["path"].endswith("/setup_done")][0]["t"]
+        result = [e for e in platform.requests("PUT") if e["path"].endswith("/result")][0]["t"]
+        return result - end_of_clone
+
+    def big(self, row, build):
+        from lockfile_support import BIG_FILLER_ENTRIES  # noqa: F401
+
+        fx = dict(FIXTURES[row], updates=self.UPDATES, before=build(self.UPDATES, lambda name: "1.0.0"), after=build(self.UPDATES, lambda name: "2.0.0"))
+        self.assertLess(len(fx["after"]), 16_000_000)
+        self.assertGreater(len(fx["after"]), 14_000_000)
+        return fx
+
+    def test_a_15_megabyte_lockfile_with_fifty_updates_is_checked_in_seconds_for_every_format(self):
+        from lockfile_support import big_package_lock, big_pnpm, big_yarn1
+
+        for row, build in (("yarn-v1", big_yarn1), ("pnpm", big_pnpm), ("npm", big_package_lock)):
+            with self.subTest(row=row):
+                self.setUp()
+                fx = self.big(row, build)
+                self.commit_fixture(fx)
+                platform, done = self.run_lockfile(fx, timeout=300)
+                self.assertRunnerOk(done)
+                report = self.report(platform)
+                self.assertEqual(report["status"], "ok", json.dumps(report)[:600])
+                self.assertLess(self.after_the_clone(platform), 20, "the check of %s took too long" % row)
+
+    def test_a_lockfile_that_lists_none_of_fifty_names_is_a_failure_in_seconds_not_minutes(self):
+        # 7.9 million one-letter lines: a line-by-line bash loop took 38 seconds for each name.
+        fx = dict(FIXTURES["yarn-v1"], updates=self.UPDATES, before="# yarn lockfile v1\n" + "a\n" * 7_900_000, after="# yarn lockfile v1\n" + "a\n" * 7_900_000)
+        self.commit_fixture(fx)
+        platform, done = self.run_lockfile(fx, timeout=300)
+        self.assertRunnerOk(done)
+        report = self.report(platform)
+        self.assertEqual(report["status"], "failed")
+        self.assertIn("does not list up0 at 2.0.0", report["excerpt"])
+        self.assertLess(self.after_the_clone(platform), 20)
+
+    def test_a_check_that_outlasts_the_clock_is_a_failure_that_says_so(self):
+        # A set builder that never returns: the run's clock (60 seconds, less 30 for the upload) ends it.
+        fx = FIXTURES["yarn-v1"]
+        self.commit_fixture(fx)
+        stuck = self.dir / "stuck-bin"
+        stuck.mkdir()
+        awk = stuck / "awk"
+        awk.write_text("#!/bin/sh\nexec sleep 300\n")
+        awk.chmod(0o755)
+        started = __import__("time").time()
+        platform, done = self.run_lockfile(fx, extra={"VERIFIER_TEST_BIN": str(stuck)}, bootstrap=self.bootstrap(fx, wall_clock_seconds=60), timeout=200)
+        self.assertRunnerOk(done)
+        report = self.report(platform)
+        self.assertEqual(report["status"], "failed", json.dumps(report)[:600])
+        self.assertEqual(report["files"], [])
+        self.assertIn("clock", report["excerpt"])
+        self.assertLess(__import__("time").time() - started, 100)
 
 
 BAD_NPM_NAMES = [
@@ -248,6 +319,8 @@ class RefusalTest(LockfileCase):
     def test_versions_that_are_not_exact_versions_are_refused(self):
         for row in ("npm", "pnpm", "yarn-v1", "yarn-berry", "mix", "composer"):
             for bad in BAD_VERSIONS:
+                if row == "composer" and bad == "1.0":
+                    continue
                 with self.subTest(row=row, version=bad[:30]):
                     self.setUp()
                     self.refuse_update(row, version=bad)
@@ -256,6 +329,7 @@ class RefusalTest(LockfileCase):
         names = [
             "leaf", "-example.com/x", "--bad.example/x", "example.com/../x", "example.com//x", "example.com/x/", "example.com/x y",
             "example.com/x@v1.0.0", "https://example.com/x", "example.com/x;id", "$(id).example/x", "example.com/.hidden", "/example.com/x", "x" * 215,
+            "example.com/x...", "example.com/...", "example.com/x/...", "example.com/x.", "example.com/a./b", "example.com/a..b", "example.com/x/..", "example.com./x",
         ]
         for bad in names:
             with self.subTest(name=bad[:30]):
@@ -335,7 +409,7 @@ class RefusalTest(LockfileCase):
                 self.assertRefused(platform, done)
 
     def test_an_ecosystem_and_a_lockfile_of_another_one_do_not_mix(self):
-        for eco, lock, manifest in (("npm", "go.sum", "go.mod"), ("Go", "package-lock.json", "package.json"), ("Hex", "composer.lock", "composer.json"), ("Packagist", "mix.lock", "mix.exs")):
+        for eco, lock, manifest in (("npm", "go.mod", "go.sum"), ("Go", "go.sum", "go.mod"), ("Go", "package-lock.json", "package.json"), ("Hex", "composer.lock", "composer.json"), ("Packagist", "mix.lock", "mix.exs")):
             with self.subTest(eco=eco, lock=lock):
                 self.setUp()
                 fx = dict(FIXTURES["npm"], eco=eco, lock=lock, manifest=manifest)
@@ -425,16 +499,16 @@ class ToolEnvironmentTest(LockfileCase):
     def test_install_scripts_are_off_by_environment_and_the_modes_lines_beat_the_images(self):
         self.run_npm(step_env=["npm_config_ignore_scripts=false", "YARN_ENABLE_SCRIPTS=true", "GOFLAGS=-insecure"])
         env = self.seen("npm-1.env").splitlines()
-        for line in ("npm_config_ignore_scripts=true", "npm_config_update_notifier=false", "npm_config_fund=false", "npm_config_audit=false"):
+        for line in ("npm_config_ignore_scripts=true", "npm_config_update_notifier=false", "npm_config_fund=false", "npm_config_audit=false", "npm_config_git=git"):
             self.assertIn(line, env)
         self.assertNotIn("npm_config_ignore_scripts=false", env, "the image's line is overridden, not just shadowed")
 
     def test_yarn_and_pnpm_have_their_own_switches_off_too(self):
         for row, lines, gone in (
-            ("yarn-v1", ("YARN_ENABLE_SCRIPTS=false", "YARN_IGNORE_PATH=1", "YARN_ENABLE_IMMUTABLE_INSTALLS=false", "npm_config_ignore_scripts=true"),
+            ("yarn-v1", ("YARN_ENABLE_SCRIPTS=false", "YARN_IGNORE_PATH=1", "YARN_ENABLE_IMMUTABLE_INSTALLS=false", "npm_config_ignore_scripts=true", "COREPACK_ENV_FILE=0"),
              ("YARN_ENABLE_SCRIPTS=true", "npm_config_ignore_scripts=false")),
-            ("yarn-berry", ("YARN_ENABLE_SCRIPTS=false", "YARN_IGNORE_PATH=1", "YARN_ENABLE_IMMUTABLE_INSTALLS=false"), ("YARN_ENABLE_SCRIPTS=true",)),
-            ("pnpm", ("npm_config_ignore_scripts=true", "npm_config_frozen_lockfile=false"), ("npm_config_ignore_scripts=false",)),
+            ("yarn-berry", ("YARN_ENABLE_SCRIPTS=false", "YARN_IGNORE_PATH=1", "YARN_ENABLE_IMMUTABLE_INSTALLS=false", "COREPACK_ENV_FILE=0"), ("YARN_ENABLE_SCRIPTS=true",)),
+            ("pnpm", ("npm_config_ignore_scripts=true", "npm_config_frozen_lockfile=false", "npm_config_ignore_pnpmfile=true", "COREPACK_ENV_FILE=0"), ("npm_config_ignore_scripts=false",)),
         ):
             with self.subTest(row=row):
                 self.setUp()
@@ -646,7 +720,7 @@ class OutcomeTest(LockfileCase):
 
     def test_the_excerpt_of_an_ok_run_is_the_tail_of_the_tool_and_holds_no_control_characters(self):
         platform, report = self.run_mode("edit")
-        self.assertLessEqual(len(report["excerpt"]), 3500)
+        self.assertLessEqual(len(report["excerpt"]), 2000, "the platform keeps 2,000 characters")
         self.assertNotIn("\x00", report["excerpt"])
 
     def test_the_two_commands_of_go_run_in_order_and_the_second_only_when_the_first_passed(self):
@@ -789,6 +863,177 @@ class UnprivilegedRunnerTest(LockfileCase):
         self.assertIn("not started as root", platform.body("result.json")["runner_error"])
         self.assertEqual(self.calls("npm"), [])
         self.assertEqual(platform.requests("PUT", "/setup_done"), [])
+
+
+class PlatformContractTest(LockfileCase):
+    """The details the platform's controller and result reader hold the runner to (their side is pinned by the
+    fake platform, which judges a result the way the platform does)."""
+
+    def ran(self, fx=None, **kwargs):
+        fx = fx or FIXTURES["npm"]
+        self.commit_fixture(fx)
+        platform, done = self.run_lockfile(fx, **kwargs)
+        return platform, done
+
+    def test_the_wall_clock_is_clamped_to_60_to_3600_seconds(self):
+        cases = [(-5, 60), (0, 60), (59.9, 60), (60, 60), (100, 100), (600.9, 600), (3600, 3600), (3601, 3600), (1e300, 3600), (-1e300, 60)]
+        for given, used in cases:
+            with self.subTest(given=given):
+                self.setUp()
+                fx = FIXTURES["npm"]
+                self.commit_fixture(fx)
+                platform, done = self.run_lockfile(fx, bootstrap=self.bootstrap(fx, wall_clock_seconds=given))
+                self.assertRunnerOk(done)
+                self.assertIn("lockfile mode, wall clock %ds" % used, done.stdout)
+
+    def test_a_missing_wall_clock_is_600_seconds(self):
+        fx = FIXTURES["npm"]
+        self.commit_fixture(fx)
+        platform, done = self.run_lockfile(fx, bootstrap=self.bootstrap(fx, wall_clock_seconds=None))
+        self.assertRunnerOk(done)
+        self.assertIn("lockfile mode, wall clock 600s", done.stdout)
+
+    def test_the_result_is_the_one_the_platform_reads_for_every_row(self):
+        # The fake platform refuses (422) anything the real reader would; a body it takes is stored.
+        for name in FIXTURES:
+            with self.subTest(row=name):
+                self.setUp()
+                fx = FIXTURES[name]
+                platform, done = self.ran(fx)
+                self.assertRunnerOk(done)
+                self.assertEqual(self.report(platform)["status"], "ok")
+                self.assertEqual(len(platform.requests("PUT", "/result")), 1, "the result is sent once")
+
+    def test_a_failed_and_an_unchanged_result_carry_no_files_and_the_runner_is_the_number_5(self):
+        for mode, status in (("none", "failed"), ("fail", "failed")):
+            with self.subTest(mode=mode):
+                self.setUp()
+                platform, done = self.ran(mode=mode)
+                self.assertRunnerOk(done)
+                report = self.report(platform)
+                self.assertEqual((report["status"], report["files"], report["runner"]), (status, [], 5))
+        self.setUp()
+        fx = FIXTURES["npm"]
+        self.commit_fixture(fx, already=True)
+        platform, done = self.run_lockfile(fx, mode="none")
+        self.assertRunnerOk(done)
+        report = self.report(platform)
+        self.assertEqual((report["status"], report["files"], report["runner"]), ("unchanged", [], 5))
+        self.setUp()
+        platform, done = self.ran(bootstrap=self.bootstrap(FIXTURES["npm"], lockfile={"updates": [{"name": "--evil", "version": "1.0.0"}]}))
+        self.assertRunnerOk(done)
+        report = self.report(platform)
+        self.assertEqual((report["status"], report["files"], report["runner"]), ("failed", [], 5))
+        self.assertIn("runner_error", report)
+
+    def test_an_answer_of_409_413_415_or_422_to_the_result_is_final(self):
+        for code in (409, 413, 415, 422):
+            with self.subTest(code=code):
+                self.setUp()
+                platform, done = self.ran(scenario={"result_answers": [code]})
+                self.assertEqual(done.returncode, 1, done.stdout[-800:])
+                self.assertEqual(len(platform.requests("PUT", "/result")), 1, "no retry after %d" % code)
+                self.assertIn("result refused (%d)" % code, done.stdout)
+
+    def test_a_server_error_is_tried_again_and_a_repeat_answered_409_means_the_first_was_stored(self):
+        platform, done = self.ran(scenario={"result_answers": [503, 200]})
+        self.assertRunnerOk(done)
+        self.assertEqual(len(platform.requests("PUT", "/result")), 2)
+        self.setUp()
+        platform, done = self.ran(scenario={"result_answers": [503, 409]})
+        self.assertRunnerOk(done)
+        self.assertEqual(len(platform.requests("PUT", "/result")), 2)
+        self.setUp()
+        platform, done = self.ran(scenario={"result_answers": [503, 503, 503]})
+        self.assertEqual(done.returncode, 1)
+        self.assertEqual(len(platform.requests("PUT", "/result")), 3)
+
+    def test_the_excerpt_is_the_last_2000_characters_of_the_tools_output(self):
+        platform, done = self.ran(mode="loud")
+        self.assertRunnerOk(done)
+        report = self.report(platform)
+        self.assertEqual(report["status"], "ok")
+        self.assertLessEqual(len(report["excerpt"]), 2000)
+        self.assertGreater(len(report["excerpt"]), 1500)
+        self.assertIn("line 400 of the tool's noisy output", report["excerpt"])
+        self.assertNotIn("line 1 of the tool's", report["excerpt"])
+
+    def test_a_file_the_platform_would_refuse_is_never_sent_and_the_run_says_why(self):
+        fx = FIXTURES["mix"]
+        good = fx["after"]
+        for what, content, text in (
+            ("invalid UTF-8", good.encode() + b"# \xff\xfe\n", "UTF-8"),
+            ("a NUL byte", good.encode() + b"# \x00\n", "NUL"),
+        ):
+            with self.subTest(file="lock", what=what):
+                self.setUp()
+                self.commit_fixture(fx)
+                platform, done = self.run_lockfile(fx, after=content)
+                self.assertRunnerOk(done)
+                report = self.report(platform)
+                self.assertEqual((report["status"], report["files"]), ("failed", []), json.dumps(report)[:500])
+                self.assertIn(text, report["excerpt"])
+                self.assertEqual(platform.requests("PUT", "/result")[0]["bytes"] < 2000, True)
+            with self.subTest(file="manifest", what=what):
+                self.setUp()
+                self.commit_fixture(fx)
+                platform, done = self.run_lockfile(fx, mode="edit", manifest_after=b"defmodule X do\n# \xff\nend\n" if text == "UTF-8" else b"x\x00y\n")
+                self.assertRunnerOk(done)
+                report = self.report(platform)
+                self.assertEqual((report["status"], report["files"]), ("failed", []), json.dumps(report)[:500])
+                self.assertIn(text, report["excerpt"])
+
+    def test_an_emptied_lockfile_is_a_failure(self):
+        platform, done = self.ran(FIXTURES["mix"], mode="emptied")
+        self.assertRunnerOk(done)
+        report = self.report(platform)
+        self.assertEqual((report["status"], report["files"]), ("failed", []))
+
+    def test_composer_versions_of_two_to_four_numbers_are_accepted(self):
+        from lockfile_support import composer_lock
+
+        for version in ("1.2", "1.2.3.4", "2.0.0-rc.1"):
+            with self.subTest(version=version):
+                self.setUp()
+                fx = dict(FIXTURES["composer"], updates=[("vendor/leaf", version)], after=composer_lock(version, prefix="v"))
+                platform, done = self.ran(fx)
+                self.assertRunnerOk(done)
+                self.assertEqual(self.report(platform)["status"], "ok", json.dumps(self.report(platform))[:500])
+                self.assertIn("vendor/leaf:%s" % version, self.calls("composer")[0])
+
+    def test_go_is_keyed_by_go_mod_and_returns_go_mod_and_go_sum(self):
+        fx = FIXTURES["go"]
+        platform, done = self.ran(fx)
+        self.assertRunnerOk(done)
+        report = self.report(platform)
+        self.assertEqual(report["status"], "ok", json.dumps(report)[:500])
+        self.assertEqual(sorted(f["path"] for f in report["files"]), ["go.mod", "go.sum"])
+        self.assertIn("example.com/leaf v1.2.0", self.file_of(report, "go.mod"))
+        self.assertIn("example.com/leaf v1.2.0 h1:", self.file_of(report, "go.sum"))
+        self.setUp()
+        sub = dict(FIXTURES["go"], dir="svc/api")
+        platform, done = self.ran(sub)
+        self.assertRunnerOk(done)
+        self.assertEqual(sorted(f["path"] for f in self.report(platform)["files"]), ["svc/api/go.mod", "svc/api/go.sum"])
+
+    def test_go_sum_alone_is_no_lockfile_and_go_mod_needs_the_go_sum_beside_it(self):
+        for lockfile in ({"lockfile_path": "go.sum", "manifest_path": "go.mod"}, {"manifest_path": "go.mod"}, {"manifest_path": "other/go.sum"}):
+            with self.subTest(lockfile=lockfile):
+                self.setUp()
+                fx = FIXTURES["go"]
+                self.commit_fixture(fx)
+                platform, done = self.run_lockfile(fx, bootstrap=self.bootstrap(fx, lockfile=lockfile))
+                self.assertRunnerOk(done)
+                report = self.report(platform)
+                self.assertEqual((report["status"], report["files"]), ("failed", []))
+                self.assertIn("runner_error", report)
+                self.assertEqual(self.calls("go"), [])
+
+    def test_a_leading_v_on_a_go_version_is_dropped_and_the_platforms_form_has_none(self):
+        fx = dict(FIXTURES["go"], updates=[("example.com/leaf", "1.2.0")])
+        platform, done = self.ran(fx)
+        self.assertRunnerOk(done)
+        self.assertEqual(self.calls("go")[0], ["get", "--", "example.com/leaf@v1.2.0"])
 
 
 class OtherModesAreUnchangedTest(LockfileCase):

@@ -20,6 +20,13 @@ As a scenario, for session mode: `fake_platform.py --scenario FILE --port PORT -
   setup_done_answer  the object answered to `PUT .../setup_done` (default {})
   setup_done_status  the status of that answer (default 200; the end of setup is then not stored)
   result_statuses    {"<seq>": 410} to refuse a job result
+  result_answers     a list of statuses answered to `PUT .../result` in order (the body of a 2xx is stored, any other
+                     is refused and not stored), then 200; a 409, 413, 415 and 422 are final for a runner
+  validate_result    "lockfile": a result is judged as the platform judges a lockfile result (schema 1, the status
+                     words, `ok` with at least one file and the others with none, only the two paths the bootstrap's
+                     `lockfile` names, each at most once, non-empty UTF-8 with no NUL, at most 16,000,000 bytes, a
+                     `runner` that is the number 5) and refused 422 when it is not; a declared length over
+                     20,000,000 bytes is refused 413 and an encoding that is not gzip is refused 415
   lose_answer        names of PUTs whose first answer is lost after the body was stored: "ready",
                      "setup_done" or "result-<seq>"; the connection is closed without a reply, and
                      a repeat of the same PUT is refused with 409 (the one-time URL was used)
@@ -41,6 +48,57 @@ import sys
 import threading
 import time
 import urllib.parse
+
+
+LOCKFILE_WIRE_MAX = 20_000_000
+LOCKFILE_FILE_MAX = 16_000_000
+
+
+def lockfile_result_problem(body, lockfile):
+    """The reason the platform's lockfile result reader would refuse BODY (the decoded JSON), or None."""
+    import base64
+
+    if not isinstance(body, dict) or body.get("schema") != 1 or body.get("status") not in ("ok", "failed", "unchanged"):
+        return "malformed"
+    files = body.get("files", [])
+    if not isinstance(files, list) or len(files) > 2:
+        return "bad_files"
+    lockfile = lockfile if isinstance(lockfile, dict) else {}
+    expected = [lockfile.get("lockfile_path"), lockfile.get("manifest_path")]
+    seen = []
+    for entry in files:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str) or not isinstance(entry.get("content_base64"), str):
+            return "bad_files"
+        if entry["path"] not in expected:
+            return "bad_path"
+        if entry["path"] in seen:
+            return "duplicate_path"
+        seen.append(entry["path"])
+        try:
+            content = base64.b64decode(entry["content_base64"] + "=" * (-len(entry["content_base64"]) % 4), validate=True)
+        except ValueError:
+            return "bad_base64"
+        if not content:
+            return "empty_file"
+        if len(content) > LOCKFILE_FILE_MAX:
+            return "too_large"
+        try:
+            content.decode("utf-8")
+        except UnicodeDecodeError:
+            return "bad_text"
+        if b"\x00" in content:
+            return "bad_text"
+    if body["status"] == "ok" and not files:
+        return "no_files"
+    if body["status"] != "ok" and files:
+        return "unexpected_files"
+    excerpt = body.get("excerpt")
+    if excerpt is not None and not isinstance(excerpt, str):
+        return "malformed"
+    runner = body.get("runner")
+    if not isinstance(runner, int) or isinstance(runner, bool) or runner != 5:
+        return "malformed"
+    return None
 
 
 def _fill(value, port):
@@ -69,6 +127,7 @@ class Platform:
         self.lock = threading.Lock()
         self.claimed = False
         self.ready_done = False
+        self.result_puts = 0
         self.setup_done_done = False
         self.lost = set()
         self.bodies = {}
@@ -259,8 +318,31 @@ class Platform:
                     elif not self._lost("result-%s" % seq):
                         self._json(200, {"status": "recorded"})
                 elif path.endswith("/result"):
-                    platform.store("result.json", body)
-                    self._json(200, {"status": "recorded"})
+                    answers = platform.scenario.get("result_answers", [])
+                    with platform.lock:
+                        status = answers[platform.result_puts] if platform.result_puts < len(answers) else 200
+                        platform.result_puts += 1
+                    if status == 200 and platform.scenario.get("validate_result") == "lockfile":
+                        declared = int(self.headers.get("content-length", "0"))
+                        encoding = (self.headers.get("content-encoding") or "").lower()
+                        if declared > LOCKFILE_WIRE_MAX:
+                            status = 413
+                        elif encoding not in ("", "gzip"):
+                            status = 415
+                        else:
+                            try:
+                                decoded = json.loads(body)
+                                problem = lockfile_result_problem(decoded, platform.scenario.get("bootstrap", {}).get("lockfile", {}))
+                            except ValueError:
+                                problem = "not valid JSON"
+                            if problem:
+                                status = 422
+                                platform.record(refused=problem)
+                    if status != 200:
+                        self._json(status, {"error": "refused"})
+                    else:
+                        platform.store("result.json", body)
+                        self._json(200, {"status": "recorded"})
                 else:
                     self._send(404)
 

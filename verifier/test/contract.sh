@@ -676,6 +676,7 @@ lockfile_cases() {
   scenario="$results/scenario.json"
   port=$((20000 + RANDOM % 20000))
   jq -n --arg sha "$sha" '{
+    validate_result: "lockfile",
     bootstrap: {
       mode: "lockfile", repo_url: "file:///origin", repo_token: "ghs_contract_read_only_token", base_sha: $sha,
       result_url: "http://127.0.0.1:@PORT@/lockfile/result", setup_done_url: "http://127.0.0.1:@PORT@/lockfile/setup_done",
@@ -684,7 +685,7 @@ lockfile_cases() {
                  updates: [{name: "--registry=http://127.0.0.1:1/", version: "1.0.0"}]}}}' >"$scenario"
   run_lockfile "$tag" "$tmp" "$port" "$scenario" "$results"
   [ -s "$results/result.json" ] || fail "no lockfile result was uploaded for a refused bootstrap"
-  jq -e '.schema == 1 and .runner.version == 5 and .status == "failed" and .files == []
+  jq -e '.schema == 1 and .runner == 5 and .status == "failed" and .files == []
          and (.runner_error | test("not one the ecosystem allows"))' "$results/result.json" >/dev/null || {
     jq . "$results/result.json" >&2
     fail "a package name that is an option of the package manager was not refused"
@@ -701,6 +702,7 @@ lockfile_cases() {
   scenario="$results/scenario.json"
   port=$((20000 + RANDOM % 20000))
   jq -n --arg sha "$sha" --arg eco "$eco" --arg lock "$lock" --arg manifest "$manifest" '{
+    validate_result: "lockfile",
     bootstrap: {
       mode: "lockfile", repo_url: "file:///origin", repo_token: "ghs_contract_read_only_token", base_sha: $sha,
       result_url: "http://127.0.0.1:@PORT@/lockfile/result", setup_done_url: "http://127.0.0.1:@PORT@/lockfile/setup_done",
@@ -709,7 +711,7 @@ lockfile_cases() {
                  updates: [{name: "leaf", version: "1.2.0"}]}}}' >"$scenario"
   run_lockfile "$tag" "$tmp" "$port" "$scenario" "$results"
   [ -s "$results/result.json" ] || fail "no lockfile result was uploaded"
-  jq -e '.schema == 1 and .runner.version == 5 and .status == "failed" and .files == [] and (has("runner_error") | not)
+  jq -e '.schema == 1 and .runner == 5 and .status == "failed" and .files == [] and (has("runner_error") | not)
          and (.excerpt | test("not installed in this image"))' "$results/result.json" >/dev/null || {
     jq . "$results/result.json" >&2
     fail "a package manager the image does not carry was not reported as such"

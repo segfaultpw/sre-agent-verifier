@@ -125,6 +125,59 @@ class NpmTest(NodeToolCase):
         self.assertEqual(platform.body("result.json")["status"], "ok")
         self.assertFalse(os.path.exists("/tmp/should-not-exist-%d" % os.getpid()))
 
+    def manifest_after_asking(self, manifest):
+        """Runs the runner on a project whose package.json is `manifest` (leaf 1.0.0 locked, 1.2.0 asked for) and
+        answers (the report, the package.json the platform would be given, or the committed one when none came back)."""
+        (self.origin / "package.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        (self.origin / ".gitignore").write_text("cache/\nnode_modules/\n")
+        self.tool(["npm", "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"], self.origin, self.tool_env)
+        self.commit_all("baseline lockfile")
+        self.registry.publish("leaf", "1.2.0")
+        platform, done = self.run_real(self.fx("package-lock.json"), self.step)
+        self.assertRunnerOk(done)
+        report = platform.body("result.json")
+        self.assertEqual(report["status"], "ok", json.dumps(report)[:1500])
+        paths = [f["path"] for f in report["files"]]
+        returned = json.loads(self.file_of(report, "package.json")) if "package.json" in paths else manifest
+        lock = json.loads(self.file_of(report, "package-lock.json"))
+        self.assertEqual(lock["packages"]["node_modules/leaf"]["version"], "1.2.0")
+        return report, returned
+
+    def test_a_package_the_manifest_names_only_as_a_peer_is_never_uninstalled(self):
+        manifest = {"name": "lib", "version": "1.0.0", "dependencies": {"app-dep": "^1.0.0"}, "peerDependencies": {"leaf": "^1.0.0"}}
+        report, returned = self.manifest_after_asking(manifest)
+        self.assertIn("leaf", returned.get("peerDependencies", {}), "the peer declaration is still there: %s" % returned)
+
+    def test_a_package_the_manifest_names_only_as_optional_is_never_uninstalled(self):
+        manifest = {"name": "lib", "version": "1.0.0", "dependencies": {"app-dep": "^1.0.0"}, "optionalDependencies": {"leaf": "^1.0.0"}}
+        report, returned = self.manifest_after_asking(manifest)
+        self.assertIn("leaf", returned.get("optionalDependencies", {}), returned)
+
+    def test_a_package_the_manifest_bundles_is_never_uninstalled(self):
+        for key in ("bundleDependencies", "bundledDependencies"):
+            with self.subTest(key=key):
+                self.setUp()
+                manifest = {"name": "lib", "version": "1.0.0", "dependencies": {"leaf": "^1.0.0"}, key: ["leaf"]}
+                report, returned = self.manifest_after_asking(manifest)
+                self.assertIn("leaf", returned.get("dependencies", {}), returned)
+                self.assertTrue(returned.get("bundleDependencies") or returned.get("bundledDependencies"), returned)
+
+    def test_a_project_npmrc_cannot_choose_the_program_npm_runs_for_a_git_dependency(self):
+        marker = self.dir / "git-program-ran"
+        program = self.dir / "git-program.sh"
+        program.write_text("#!/bin/sh\ntouch %s\nexit 1\n" % marker)
+        program.chmod(0o755)
+        self.baseline({"app-dep": "^1.0.0"})
+        (self.origin / "package.json").write_text(
+            json.dumps({"name": "app", "version": "1.0.0", "dependencies": {"app-dep": "^1.0.0", "gitdep": "git+ssh://git@example.invalid/x/gitdep.git#v1.0.0"}}, indent=2) + "\n"
+        )
+        (self.origin / ".npmrc").write_text("git=%s\n" % program)
+        self.commit_all("a project that points npm at its own git program and has a git dependency the lockfile lacks")
+        self.registry.publish("leaf", "1.2.0")
+        platform, done = self.run_real(self.fx("package-lock.json"), self.step)
+        self.assertRunnerOk(done)
+        self.assertFalse(marker.exists(), "npm ran the program the project's .npmrc named")
+
 
 @unittest.skipUnless(have("yarn", "node"), "needs yarn")
 class YarnV1Test(NodeToolCase):
@@ -163,6 +216,22 @@ class PnpmTest(NodeToolCase):
         self.assertEqual(report["status"], "ok", json.dumps(report)[:1500])
         self.assertIn("leaf@1.2.0", self.file_of(report, "pnpm-lock.yaml"))
 
+    def test_a_pnpmfile_of_the_repository_is_not_loaded(self):
+        probe = subprocess.run(["pnpm", "--version"], capture_output=True, text=True, timeout=120)
+        if probe.returncode != 0:
+            self.skipTest("pnpm does not run here: %s" % probe.stderr[-200:])
+        store = str(self.dir / "pnpm-store")
+        self.project({"app-dep": "^1.0.0"})
+        self.tool(["pnpm", "install", "--lockfile-only", "--ignore-scripts"], self.origin, dict(self.tool_env, npm_config_store_dir=store))
+        marker = self.dir / "pnpmfile-ran"
+        (self.origin / ".pnpmfile.cjs").write_text("require('fs').writeFileSync(%s, 'ran');\nmodule.exports = { hooks: {} };\n" % json.dumps(str(marker)))
+        self.commit_all("baseline lockfile and a pnpmfile")
+        self.registry.publish("leaf", "1.2.0")
+        platform, done = self.run_real(self.fx("pnpm-lock.yaml"), self.step + ["npm_config_store_dir=%s" % store])
+        self.assertRunnerOk(done)
+        self.assertEqual(platform.body("result.json")["status"], "ok", json.dumps(platform.body("result.json"))[:800])
+        self.assertFalse(marker.exists(), "pnpm loaded .pnpmfile.cjs from the repository")
+
 
 @unittest.skipUnless(have("go"), "needs go")
 class GoTest(RealToolCase):
@@ -187,7 +256,7 @@ class GoTest(RealToolCase):
         self.commit_all("go fixture")
 
     def fx(self):
-        return dict(eco="Go", lock="go.sum", manifest="go.mod", dir="", updates=[("example.com/leaf", "1.2.0")])
+        return dict(eco="Go", lock="go.mod", manifest="go.sum", dir="", updates=[("example.com/leaf", "1.2.0")])
 
     def step_lines(self):
         return ["%s=%s" % (k, v) for k, v in self.env.items() if k not in ("HOME", "GOFLAGS", "GOTOOLCHAIN")]

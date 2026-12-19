@@ -94,7 +94,7 @@ fi
 # unprivileged user cannot change a root-owned directory later.) ipcrm is optional, and checked
 # when the image has it.
 ROOT_TOOLS=(
-  base64 cat chmod chown comm cp curl cut date env find getent git grep gzip head id install jq
+  base64 cat chmod chown cmp comm cp curl cut date env find getent git grep gzip head id install jq
   mkdir mkfifo mv readlink realpath rm sed setpriv setsid sleep sort stat tail timeout tr
   wc xargs
 )
@@ -1837,15 +1837,22 @@ scan_main() {
 # What is trusted afterwards: nothing the tool could have written. The runner reads the two files
 # as the unprivileged user (a link or anything that is not a plain file inside the tree is
 # refused, and root never opens a path the repository named), compares them with copies it took
-# before the tool started, rebuilds git's index from the pinned commit so no flag the tool set
-# can hide a change, and reports ok only when no other tracked file differs.
+# before the tool started, rebuilds git's index from the pinned commit (so an index flag the tool
+# set hides nothing) and reports ok only when no other tracked file differs. That check is a
+# sanity check, not a boundary: the tool runs as the owner of `.git`, so one that rewrites git's
+# own files (its config, its attributes, a .gitignore that ignores itself) can hide a change from
+# it. Nothing but the two named files is ever read back and returned, which is what bounds the
+# result.
 # ---------------------------------------------------------------------------
 LOCKFILE_MAX_UPDATES=50
 LOCKFILE_MAX_FILE_BYTES=16000000
 LOCKFILE_BODY_MAX_BYTES=20000000
 LOCKFILE_WALL_DEFAULT=600
 LOCKFILE_WALL_MAX=3600
-LOCKFILE_EXCERPT_CHARS=3500
+# What the platform keeps of an excerpt: its tail is what says why, so the tail is all that is sent.
+LOCKFILE_EXCERPT_CHARS=2000
+# The most a set of name@version lines may take on disk (bash's ulimit -f counts 1024 byte blocks).
+LOCKFILE_SET_LIMIT_KB=131072
 
 LOCKFILE_VALID='
   ((.repo_url | type) == "string") and (.repo_url | length > 0)
@@ -1868,10 +1875,11 @@ LOCKFILE_VALID='
 # refused, never cleaned. None of them admits a leading dash, a colon, a space, a quote, a `$`, a
 # backtick, a backslash, a `..` segment, a URL or a path.
 LF_RE_NPM_NAME='^(@[A-Za-z0-9][A-Za-z0-9._~-]*/)?[A-Za-z0-9][A-Za-z0-9._~-]*$'
-LF_RE_GO_NAME='^[A-Za-z0-9][A-Za-z0-9-]*([.][A-Za-z0-9-]+)+(/[A-Za-z0-9][A-Za-z0-9._~-]*)*$'
+LF_RE_GO_NAME='^[A-Za-z0-9][A-Za-z0-9-]*([.][A-Za-z0-9-]+)+(/[A-Za-z0-9]([A-Za-z0-9._~-]*[A-Za-z0-9_~-])?)*$'
 LF_RE_MIX_NAME='^[a-z][a-z0-9_]*$'
 LF_RE_COMPOSER_NAME='^[a-z0-9]([a-z0-9._-]*[a-z0-9])?/[a-z0-9]([a-z0-9._-]*[a-z0-9])?$'
 LF_RE_SEMVER='^[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?([+][0-9A-Za-z][0-9A-Za-z.-]*)?$'
+LF_RE_COMPOSER_VERSION='^[0-9]+([.][0-9]+){1,3}(-[0-9A-Za-z][0-9A-Za-z.-]*)?([+][0-9A-Za-z][0-9A-Za-z.-]*)?$'
 LF_RE_GO_VERSION='^[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?([+]incompatible)?$'
 LF_RE_PATH='^[A-Za-z0-9._@+~/-]+$'
 
@@ -1912,7 +1920,7 @@ lockfile_plan() {
     npm:package-lock.json) LF_TOOL=npm LF_MANIFEST_BASE=package.json ;;
     npm:yarn.lock) LF_TOOL=yarn LF_MANIFEST_BASE=package.json ;;
     npm:pnpm-lock.yaml) LF_TOOL=pnpm LF_MANIFEST_BASE=package.json ;;
-    go:go.sum) LF_TOOL=go LF_MANIFEST_BASE=go.mod ;;
+    go:go.mod) LF_TOOL=go LF_MANIFEST_BASE=go.sum ;;
     hex:mix.lock) LF_TOOL=mix LF_MANIFEST_BASE=mix.exs ;;
     packagist:composer.lock) LF_TOOL=composer LF_MANIFEST_BASE=composer.json ;;
     *)
@@ -1937,11 +1945,16 @@ lockfile_check_updates() {
     npm | yarn | pnpm) name_re=$LF_RE_NPM_NAME version_re=$LF_RE_SEMVER ;;
     go) name_re=$LF_RE_GO_NAME version_re=$LF_RE_GO_VERSION ;;
     mix) name_re=$LF_RE_MIX_NAME version_re=$LF_RE_SEMVER ;;
-    composer) name_re=$LF_RE_COMPOSER_NAME version_re=$LF_RE_SEMVER ;;
+    composer) name_re=$LF_RE_COMPOSER_NAME version_re=$LF_RE_COMPOSER_VERSION ;;
   esac
   while IFS=$'\t' read -r name version; do
     if [ "$LF_TOOL" = go ] && [[ "$version" == v* ]]; then version=${version#v}; fi
     if [ "${#name}" -gt 214 ] || ! [[ "$name" =~ $name_re ]]; then
+      LF_WHY="a package name is not one the ecosystem allows, so nothing was run"
+      return 1
+    fi
+    # A Go path with two dots in a row is a package pattern (`...`) or no path at all, never a module.
+    if [ "$LF_TOOL" = go ] && [[ "$name" == *..* ]]; then
       LF_WHY="a package name is not one the ecosystem allows, so nothing was run"
       return 1
     fi
@@ -1971,17 +1984,20 @@ lockfile_env() {
   MODE_ENV=()
   case "$LF_TOOL" in
     npm)
+      # `git` is the program npm runs for a git dependency, and a project's .npmrc may name its own.
       MODE_ENV=(npm_config_ignore_scripts=true npm_config_update_notifier=false npm_config_fund=false
-        npm_config_audit=false NODE_USE_ENV_PROXY=1)
+        npm_config_audit=false npm_config_git=git NODE_USE_ENV_PROXY=1)
       ;;
     pnpm)
-      MODE_ENV=(npm_config_ignore_scripts=true npm_config_frozen_lockfile=false npm_config_update_notifier=false
-        COREPACK_ENABLE_AUTO_PIN=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0 NODE_USE_ENV_PROXY=1)
+      # The repository's .pnpmfile.cjs is JavaScript pnpm loads whatever --ignore-scripts says.
+      MODE_ENV=(npm_config_ignore_scripts=true npm_config_ignore_pnpmfile=true npm_config_frozen_lockfile=false
+        npm_config_update_notifier=false COREPACK_ENABLE_AUTO_PIN=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+        COREPACK_ENV_FILE=0 NODE_USE_ENV_PROXY=1)
       ;;
     yarn)
       MODE_ENV=(npm_config_ignore_scripts=true YARN_ENABLE_SCRIPTS=false YARN_IGNORE_PATH=1
         YARN_ENABLE_IMMUTABLE_INSTALLS=false COREPACK_ENABLE_AUTO_PIN=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0
-        NODE_USE_ENV_PROXY=1)
+        COREPACK_ENV_FILE=0 NODE_USE_ENV_PROXY=1)
       ;;
     go) MODE_ENV=(GOTOOLCHAIN=local "GOFLAGS=-buildvcs=false -mod=mod" GOWORK=off) ;;
     composer) MODE_ENV=(COMPOSER_NO_INTERACTION=1 COMPOSER_NO_AUDIT=1 COMPOSER_NO_PLUGINS=1) ;;
@@ -2009,7 +2025,11 @@ lockfile_command() {
       LF_ARGV=("${run[@]}" npm install --package-lock-only --ignore-scripts --no-audit --no-fund -- "${specs[@]}")
       if jq -e 'type == "object"' "$OUT/manifest-before" >/dev/null 2>&1; then
         for i in "${!LF_NAMES[@]}"; do
-          if ! jq -e --arg n "${LF_NAMES[$i]}" '[.dependencies, .devDependencies, .optionalDependencies] | any(type == "object" and has($n))' "$OUT/manifest-before" >/dev/null 2>&1; then
+          # The manifest's own: a name in any table that declares a dependency of the project. An uninstall
+          # would take a peer, an optional or a bundled declaration out of the manifest with it.
+          if ! jq -e --arg n "${LF_NAMES[$i]}" '
+              ([.dependencies, .devDependencies, .optionalDependencies, .peerDependencies] | any(type == "object" and has($n)))
+              or ([.bundleDependencies, .bundledDependencies] | any(type == "array" and any(.[]; . == $n)))' "$OUT/manifest-before" >/dev/null 2>&1; then
             indirect+=("${LF_NAMES[$i]}")
           fi
         done
@@ -2020,7 +2040,7 @@ lockfile_command() {
       ;;
     pnpm)
       for i in "${!LF_NAMES[@]}"; do specs+=("${LF_NAMES[$i]}@${LF_VERSIONS[$i]}"); done
-      LF_ARGV=("${run[@]}" pnpm update --lockfile-only --ignore-scripts -- "${specs[@]}")
+      LF_ARGV=("${run[@]}" pnpm update --lockfile-only --ignore-scripts --ignore-pnpmfile -- "${specs[@]}")
       ;;
     yarn)
       for i in "${!LF_NAMES[@]}"; do specs+=("${LF_NAMES[$i]}@${LF_VERSIONS[$i]}"); done
@@ -2050,80 +2070,126 @@ lockfile_command() {
   esac
 }
 
-# lockfile_set FILE OUTFILE: for a lockfile that is JSON, the sorted `name@version` of everything it
-# lists, in OUTFILE; answers 1 when it cannot be read.
+# What a lockfile lists, as one `name@version` per line in $OUT/lock-set, built in ONE pass over
+# the file by a program of the unprivileged user (so the run's clock cuts it off and the tool's
+# lockfile is never parsed by root). Every requested package is then one fixed-string whole-line
+# lookup, however many were asked for. A line of a header is read to its first 20,000 characters
+# and a key line to its first 600: longer than any real one, and a name past the cut is "not
+# listed" (a failure), never a wrong success.
+LF_AWK_YARN='
+/^#/ || /^$/ { n = 0; next }
+/^[^ ]/ {
+  n = 0
+  delete names
+  line = $0
+  if (length(line) > 20000) line = substr(line, 1, 20000)
+  q = sprintf("%c", 34)
+  gsub(q, "", line)
+  sub(/:$/, "", line)
+  count = split(line, parts, ", ")
+  for (i = 1; i <= count; i++) {
+    d = parts[i]
+    at = index(substr(d, 2), "@")
+    if (at > 0) { names[substr(d, 1, at)] = 1; n++ }
+  }
+  next
+}
+/^  version:? / {
+  if (n == 0) next
+  v = $0
+  sub(/^  version:? /, "", v)
+  q = sprintf("%c", 34)
+  gsub(q, "", v)
+  v = substr(v, 1, 100)
+  for (name in names) print name "@" v
+  n = 0
+}'
+LF_AWK_PNPM='
+{
+  line = $0
+  if (length(line) > 600) line = substr(line, 1, 600)
+  sub(/^[ \t]+/, "", line)
+  q = sprintf("%c", 34); a = sprintf("%c", 39)
+  gsub(q, "", line)
+  gsub(a, "", line)
+  sub(/^\//, "", line)
+  c = index(line, ":")
+  key = (c > 0) ? substr(line, 1, c - 1) : line
+  if (key == "") next
+  # name@version, the form of lockfile versions 6 and 9 (a scoped name has its own slash first)
+  if (substr(key, 1, 1) == "@") {
+    s = index(key, "/")
+    at = 0
+    if (s > 0) { r = index(substr(key, s + 1), "@"); if (r > 0) at = s + r }
+  } else {
+    at = index(key, "@")
+  }
+  if (at > 1) emit(substr(key, 1, at - 1), substr(key, at + 1))
+  # name/version, the form of lockfile version 5
+  s = index(key, "/")
+  if (s > 1) {
+    if (substr(key, 1, 1) == "@") {
+      r = index(substr(key, s + 1), "/")
+      if (r > 0) emit(substr(key, 1, s + r - 1), substr(key, s + r + 1))
+    } else {
+      emit(substr(key, 1, s - 1), substr(key, s + 1))
+    }
+  }
+}
+function emit(name, ver,   p) {
+  p = index(ver, "("); if (p > 0) ver = substr(ver, 1, p - 1)
+  p = index(ver, "_"); if (p > 0) ver = substr(ver, 1, p - 1)
+  if (ver != "") print name "@" ver
+}'
+LF_AWK_GO_SUM='
+NF >= 2 {
+  v = $2
+  sub(/\/go\.mod$/, "", v)
+  sub(/^v/, "", v)
+  print $1 "@" v
+}'
+LF_AWK_MIX='
+length($0) <= 2000 {
+  q = sprintf("%c", 34)
+  n = split($0, f, q)
+  if (n >= 5 && f[3] == ": {:hex, :" f[2] ", " && substr(f[5], 1, 1) == ",") print f[2] "@" f[4]
+}'
+LF_JQ_PACKAGE_LOCK='
+  def v1: (.dependencies // {}) | to_entries[] | ({n: .key, v: .value.version}, (.value | v1));
+  ( [ (.packages // {}) | to_entries[] | select(.key != "")
+      | {n: (.value.name // (.key | sub("^.*node_modules/"; ""))), v: .value.version} ]
+    + [ v1 ] )
+  | .[] | select((.n | type) == "string" and (.v | type) == "string" and ((.n + .v) | test("[\n\r]") | not))
+  | "\(.n)@\(.v)"'
+LF_JQ_COMPOSER='
+  [(.packages // [])[], (.["packages-dev"] // [])[]]
+  | .[] | select((.name | type) == "string" and (.version | type) == "string" and ((.name + .version) | test("[\n\r]") | not))
+  | "\(.name)@\(.version | ltrimstr("v"))"'
+
+# lockfile_set FILE: $OUT/lock-set from the file that names the versions (the lockfile, or go.sum
+# for Go). Answers 0, 124 (the run's clock ran out) or another status (it could not be read).
 lockfile_set() {
+  local rc file=$1
+  : >"$OUT/lock-set"
   case "$LF_LOCK_BASE" in
-    package-lock.json)
-      jq -r '
-        def v1: (.dependencies // {}) | to_entries[] | ({n: .key, v: .value.version}, (.value | v1));
-        ( [ (.packages // {}) | to_entries[] | select(.key != "")
-            | {n: (.value.name // (.key | sub("^.*node_modules/"; ""))), v: .value.version} ]
-          + [ v1 ] )
-        | .[] | select((.n | type) == "string" and (.v | type) == "string") | "\(.n)@\(.v)"' "$1" 2>/dev/null | LC_ALL=C sort -u >"$2"
-      [ "${PIPESTATUS[0]}" -eq 0 ]
-      ;;
-    composer.lock)
-      jq -r '[(.packages // [])[], (.["packages-dev"] // [])[]]
-        | .[] | select((.name | type) == "string" and (.version | type) == "string")
-        | "\(.name)@\(.version | ltrimstr("v"))"' "$1" 2>/dev/null | LC_ALL=C sort -u >"$2"
-      [ "${PIPESTATUS[0]}" -eq 0 ]
-      ;;
+    package-lock.json) set -- jq -r "$LF_JQ_PACKAGE_LOCK" ;;
+    composer.lock) set -- jq -r "$LF_JQ_COMPOSER" ;;
+    yarn.lock) set -- awk "$LF_AWK_YARN" ;;
+    pnpm-lock.yaml) set -- awk "$LF_AWK_PNPM" ;;
+    go.mod) set -- awk "$LF_AWK_GO_SUM" ;;
+    mix.lock) set -- awk "$LF_AWK_MIX" ;;
     *) return 1 ;;
   esac
+  OP_STDIN="$file" OP_STDOUT="$OUT/lock-set" sandbox_op "$BASH" -c 'ulimit -f "$0"; exec "$@"' "$LOCKFILE_SET_LIMIT_KB" "$@"
+  rc=$?
+  OP_STDIN=/dev/null
+  OP_STDOUT=/dev/null
+  return "$rc"
 }
 
-# lockfile_names FILE NAME VERSION: whether the lockfile in FILE lists NAME at VERSION.
+# lockfile_names NAME VERSION: whether the set lists NAME at VERSION.
 lockfile_names() {
-  local file=$1 name=$2 version=$3 line rest in_entry=no
-  case "$LF_LOCK_BASE" in
-    package-lock.json | composer.lock) grep -qxF -- "$name@$version" "$OUT/lock-set" ;;
-    go.sum)
-      # A module a build uses has a `<module> v1.2.3 h1:` line and one `<module> v1.2.3/go.mod h1:`;
-      # one the build only reads the requirements of has the second alone. Either names the version.
-      grep -F -e "$name v$version " -e "$name v$version/go.mod " "$file" | while read -r module ver _; do
-        if [ "$module" = "$name" ] && { [ "$ver" = "v$version" ] || [ "$ver" = "v$version/go.mod" ]; }; then exit 7; fi
-      done
-      [ "${PIPESTATUS[1]}" -eq 7 ]
-      ;;
-    mix.lock) grep -qF -- "\"$name\": {:hex, :$name, \"$version\"," "$file" ;;
-    pnpm-lock.yaml)
-      while IFS= read -r line; do
-        line=${line#"${line%%[![:space:]]*}"}
-        line=${line//[\'\"]/}
-        line=${line#/}
-        for rest in "$name@$version" "$name/$version"; do
-          if [ "$line" = "$rest:" ] || [ "${line#"$rest"}" != "$line" ]; then
-            case "${line#"$rest"}" in '' | : | :* | '('* | _*) return 0 ;; esac
-          fi
-        done
-      done < <(grep -F -e "$name@$version" -e "$name/$version" "$file")
-      return 1
-      ;;
-    yarn.lock)
-      while IFS= read -r line; do
-        case "$line" in
-          '' | '#'*) in_entry=no ;;
-          [!\ ]*)
-            in_entry=no
-            line=${line//\"/}
-            line=${line%:}
-            case ", $line" in *", $name@"*) in_entry=yes ;; esac
-            ;;
-          '  version '* | '  version: '*)
-            if [ "$in_entry" = yes ]; then
-              rest=${line#'  version'}
-              rest=${rest#:}
-              rest=${rest# }
-              rest=${rest//\"/}
-              if [ "$rest" = "$version" ]; then return 0; fi
-            fi
-            ;;
-        esac
-      done <"$file"
-      return 1
-      ;;
-  esac
+  grep -qxF -- "$1@$2" "$OUT/lock-set"
 }
 
 LOCKFILE_READ_SCRIPT='
@@ -2178,9 +2244,8 @@ lockfile_clean() {
 # compressed form, in $OUT.
 lockfile_body() {
   jq -nc --slurpfile files "$OUT/lockfile-files.json" --arg status "$1" --arg excerpt "$2" \
-    --arg runner_error "$3" --arg runtime "$RUNTIME" --argjson version "$RUNNER_VERSION" \
-    '{schema: 1, status: $status, files: $files[0], excerpt: $excerpt,
-      runner: {runtime: $runtime, version: $version}}
+    --arg runner_error "$3" --argjson version "$RUNNER_VERSION" \
+    '{schema: 1, status: $status, files: $files[0], excerpt: $excerpt, runner: $version}
      + (if $runner_error == "" then {} else {runner_error: $runner_error} end)' >"$OUT/lockfile-result.json"
   gzip -c -n "$OUT/lockfile-result.json" >"$OUT/lockfile-result.json.gz"
 }
@@ -2193,7 +2258,7 @@ lockfile_report() {
   local verdict=$1 excerpt runner_error=${3:-} i body="$OUT/lockfile-result.json"
   excerpt=$(lockfile_clean "$2")
   if [ "${#excerpt}" -gt "$LOCKFILE_EXCERPT_CHARS" ]; then excerpt=${excerpt: -$LOCKFILE_EXCERPT_CHARS}; fi
-  if [ -n "$runner_error" ]; then LF_PATHS_OUT=() LF_B64_OUT=(); fi
+  if [ -n "$runner_error" ] || [ "$verdict" != ok ]; then LF_PATHS_OUT=() LF_B64_OUT=(); fi
   printf '[]' >"$OUT/lockfile-files.json"
   for i in "${!LF_PATHS_OUT[@]}"; do
     jq -c --arg path "${LF_PATHS_OUT[$i]}" --rawfile content "${LF_B64_OUT[$i]}" \
@@ -2228,13 +2293,35 @@ lockfile_failed() {
   lockfile_report failed "$1"
 }
 
+LOCKFILE_CLOCK_SENTENCE="the run's clock ran out while the lockfile was being checked"
+
+# lockfile_text_ok FILE: answers 0 when FILE is text the platform takes (not empty, no NUL byte,
+# valid UTF-8), else 1 with LF_PROBLEM saying what is wrong with it.
+LF_PROBLEM=""
+lockfile_text_ok() {
+  LF_PROBLEM=""
+  if [ ! -s "$1" ]; then
+    LF_PROBLEM="empty"
+    return 1
+  fi
+  if [ "$(tr -d '\000' <"$1" | wc -c)" != "$(wc -c <"$1")" ]; then
+    LF_PROBLEM="not text (it holds a NUL byte)"
+    return 1
+  fi
+  if LC_ALL=C.UTF-8 grep -qaxv '.*' "$1"; then
+    LF_PROBLEM="not valid UTF-8 text"
+    return 1
+  fi
+  return 0
+}
+
 # lockfile_constraint_hint: for Mix, the one reason a requested version is not reached.
 lockfile_constraint_hint() {
   if [ "$LF_TOOL" = mix ]; then printf '; the version constraint in mix.exs may not allow it'; fi
 }
 
 lockfile_main() {
-  local result_url wall_clock rows rc i name path after entry xy bad="" count
+  local result_url wall_clock rows rc i name path after entry xy bad="" count verified
   local lock_changed=no manifest_changed=no
   json_string "$BOOTSTRAP_FILE" '.result_url'
   result_url=$REPLY
@@ -2244,7 +2331,6 @@ lockfile_main() {
   fi
   read_proxy_credentials "$BOOTSTRAP_FILE"
   if ! curl_config "$RESULT_CONFIG" "$result_url"; then exit 1; fi
-  log "lockfile mode"
 
   if [ -n "$PROXY_ENDPOINT" ] && [ -z "$PROXY_USER" ]; then
     lockfile_refuse "the lockfile bootstrap carries no proxy credentials, so nothing can be fetched"
@@ -2258,7 +2344,7 @@ lockfile_main() {
   REPO_URL=$(jq -r '.repo_url' "$BOOTSTRAP_FILE")
   REPO_TOKEN=$(jq -r '.repo_token // ""' "$BOOTSTRAP_FILE")
   BASE_SHA=$(jq -r '.base_sha' "$BOOTSTRAP_FILE")
-  wall_clock=$(jq -r '(.wall_clock_seconds // 600) | floor' "$BOOTSTRAP_FILE")
+  wall_clock=$(jq -r '((.wall_clock_seconds // 600) | floor) as $w | [[$w, 60] | max, 3600] | min' "$BOOTSTRAP_FILE")
   MAX_OUTPUT_BYTES=$(jq -r '(.max_output_bytes // 1000000) | floor' "$BOOTSTRAP_FILE")
   json_string "$BOOTSTRAP_FILE" '.setup_done_url'
   SETUP_DONE_URL=$REPLY
@@ -2272,6 +2358,7 @@ lockfile_main() {
   case "$wall_clock" in '' | *[!0-9]*) wall_clock=$LOCKFILE_WALL_DEFAULT ;; esac
   if [ "$wall_clock" -lt 60 ]; then wall_clock=60; fi
   if [ "$wall_clock" -gt "$LOCKFILE_WALL_MAX" ]; then wall_clock=$LOCKFILE_WALL_MAX; fi
+  log "lockfile mode, wall clock ${wall_clock}s"
   case "$MAX_OUTPUT_BYTES" in '' | *[!0-9]* | 0) MAX_OUTPUT_BYTES=1000000 ;; esac
   # The upload needs its own thirty seconds at the end.
   DEADLINE=$((wall_clock - 30))
@@ -2373,25 +2460,41 @@ lockfile_main() {
   done
 
   # Every package asked for must be in the lockfile at the version asked for, whatever the tool said.
-  case "$LF_LOCK_BASE" in
-    package-lock.json | composer.lock)
-      if ! lockfile_set "$OUT/lock-after" "$OUT/lock-set"; then lockfile_failed "the lockfile the command left is not readable"; fi
-      ;;
+  # The versions Go names are in go.sum (the file beside go.mod), the others' in the lockfile itself.
+  # One pass builds the set (a program of the unprivileged user, cut off by the run's clock) and each
+  # name is one lookup in it; the clock is looked at before each phase and each name.
+  if [ "$LF_TOOL" = go ]; then verified="$OUT/manifest-after"; else verified="$OUT/lock-after"; fi
+  if [ "$SECONDS" -ge "$DEADLINE" ]; then lockfile_failed "$LOCKFILE_CLOCK_SENTENCE"; fi
+  lockfile_set "$verified"
+  rc=$?
+  case "$rc" in
+    0) ;;
+    124) lockfile_failed "$LOCKFILE_CLOCK_SENTENCE" ;;
+    *) lockfile_failed "the lockfile the command left could not be read for the check" ;;
   esac
   for i in "${!LF_NAMES[@]}"; do
-    if ! lockfile_names "$OUT/lock-after" "${LF_NAMES[$i]}" "${LF_VERSIONS[$i]}"; then
+    if [ "$SECONDS" -ge "$DEADLINE" ]; then lockfile_failed "$LOCKFILE_CLOCK_SENTENCE"; fi
+    if ! lockfile_names "${LF_NAMES[$i]}" "${LF_VERSIONS[$i]}"; then
       lockfile_failed "the lockfile does not list ${LF_NAMES[$i]} at ${LF_VERSIONS[$i]} after the command$(lockfile_constraint_hint)"
     fi
   done
 
+  # What changed is judged on the bytes, and only a file that changed is sent.
+  if ! cmp -s "$OUT/lock-before" "$OUT/lock-after"; then lock_changed=yes; fi
+  if ! cmp -s "$OUT/manifest-before" "$OUT/manifest-after"; then manifest_changed=yes; fi
+  # The platform takes a file that is UTF-8 text with no NUL byte and is not empty; one that is not
+  # is said so here rather than refused there.
+  for path in "$LF_LOCK" "$LF_MANIFEST"; do
+    if [ "$path" = "$LF_LOCK" ]; then after=lock; else after=manifest; fi
+    if [ "$after" = lock ] && [ "$lock_changed" = no ]; then continue; fi
+    if [ "$after" = manifest ] && [ "$manifest_changed" = no ]; then continue; fi
+    if ! lockfile_text_ok "$OUT/$after-after"; then
+      lockfile_failed "$path is $LF_PROBLEM, so it was not used"
+    fi
+  done
   for after in lock manifest; do
     base64 -w0 "$OUT/$after-after" >"$OUT/$after-after.b64"
-    base64 -w0 "$OUT/$after-before" >"$OUT/$after-before.b64"
   done
-  if [ "$(wc -c <"$OUT/lock-after.b64")" != "$(wc -c <"$OUT/lock-before.b64")" ] ||
-    [ "$(<"$OUT/lock-after.b64")" != "$(<"$OUT/lock-before.b64")" ]; then lock_changed=yes; fi
-  if [ "$(wc -c <"$OUT/manifest-after.b64")" != "$(wc -c <"$OUT/manifest-before.b64")" ] ||
-    [ "$(<"$OUT/manifest-after.b64")" != "$(<"$OUT/manifest-before.b64")" ]; then manifest_changed=yes; fi
   LF_PATHS_OUT=() LF_B64_OUT=()
   if [ "$lock_changed" = yes ]; then LF_PATHS_OUT+=("$LF_LOCK"); LF_B64_OUT+=("$OUT/lock-after.b64"); fi
   if [ "$manifest_changed" = yes ]; then LF_PATHS_OUT+=("$LF_MANIFEST"); LF_B64_OUT+=("$OUT/manifest-after.b64"); fi

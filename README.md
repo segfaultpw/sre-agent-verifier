@@ -58,7 +58,7 @@ Python under `/opt/semgrep` that your repository's commands do not see.
 
 Since runner version 5 the same image can also run a **lockfile run**: one clone at a pinned commit and one
 package manager command, chosen by the runner itself from a table keyed by the lockfile's file name (npm,
-Yarn, pnpm, Go, Mix and Composer), that moves named packages to named versions in one lockfile. The
+Yarn, pnpm, Go keyed by `go.mod`, Mix and Composer), that moves named packages to named versions in one lockfile. The
 bootstrap carries no command, only names and versions, and each one is checked against a strict pattern for
 its ecosystem before anything is cloned or run and passed to the tool as a separate argument. Install and
 lifecycle scripts are off by flag and by environment variable, the tool runs as the same unprivileged user

@@ -264,7 +264,8 @@ outside its home, `/tmp`, `/var/tmp`, `/dev/shm` and `/dev/mqueue`. Go's `GOPATH
 
 `runner.version` is the runner's own version, whatever the mode: a run, a session job, a ready report, a
 scan and a lockfile result all carry the version of the runner that wrote them (5 in this release; it was
-3 when sessions were introduced and 4 when scans were).
+3 when sessions were introduced and 4 when scans were). A lockfile result carries it as the bare number
+(`"runner": 5`), the shape the platform's reader takes, not as this object.
 
 Status is one of `pass`, `fail`, `error`, `timeout`, `limit`, `skipped`. A step of the
 profile carries its `index` in the run's command list, and **never the command's text**:
@@ -678,13 +679,19 @@ not match refuses the whole bootstrap (nothing is cleaned, nothing is skipped).
 ```
 
 * `mode` is `"lockfile"`. `base_sha`, `result_url` and `setup_done_url` are required, as for a scan.
-  `wall_clock_seconds` is optional (600 by default, a value outside 60 to 3600 is moved to the nearer end) and `max_output_bytes` is
-  optional (1,000,000 by default): the one clock and the one output cap of the tool.
-* `lockfile.ecosystem` is `npm`, `Go`, `Hex` or `Packagist` (compared without regard to case).
+  `wall_clock_seconds` is optional (600 by default; any number is read down to a whole number and moved to
+  the nearer end of 60 to 3600, so `-5` is 60 and `1e300` is 3600) and `max_output_bytes` is
+  optional (1,000,000 by default): the one clock and the one output cap of the tool. The clock is one for
+  everything the runner does after the clone, the check of the result included (it keeps 30 seconds of it for
+  the upload).
+* `lockfile.ecosystem` is the OSV name, `npm`, `Go`, `Hex` or `Packagist` (compared without regard to case).
   `lockfile_path` is relative to the repository, at most 300 characters of `A-Z a-z 0-9 . _ @ + ~ / -`,
   never absolute, never starting with `-`, never with a `..`, `.` or `.git` part, a `//` or a trailing `/`.
-  `manifest_path` must be the manifest of that lockfile **in the same directory**. At most 50 `updates`, at
-  least 1, no package twice.
+  `manifest_path` must be the file the table names for that lockfile **in the same directory**. **Go is keyed by
+  `go.mod`**: `lockfile_path` ends in `go.mod` and `manifest_path` is the `go.sum` beside it (the file the
+  platform stores as the dependency file); a `go.sum` as the lockfile is refused. At most 50 `updates`, at
+  least 1, no package twice. A version is sent without a leading `v` (for Go the runner adds the one the
+  command wants; one that carries a `v` is read the same way).
 * `proxy` holds all three of `user`, `runner` and `setup` on the hosted verifier, and a bootstrap without
   them is refused before anything is fetched. In a lockfile run the platform's answer to `setup_done_url`
   revokes **the clone token only**: the tool runs with the `setup` credential, so the platform keeps `setup`
@@ -708,19 +715,31 @@ What the runner does, in this order:
    the repository runs, and a `steps` or `files` the bootstrap carries is ignored.
 5. Judges the result: a nonzero exit, the clock, the output cap, the kernel's out-of-memory kill and exit
    `127` ("not installed in this image") are each a `failed` result that says so.
-6. Checks the tree: git's index is rebuilt from `base_sha` (so no flag the tool set can hide a change) and
-   `git status` must list nothing but the lockfile and the manifest. A tracked file that differs is a
-   failure; so is an untracked file that is not ignored by the repository, **unless** it sits in a
-   directory the tool is known to fill: `node_modules/`, `.pnpm-store/`, `.yarn/cache/`,
-   `.yarn/unplugged/`, `.yarn/install-state.gz` and `.yarn/build-state.yml` (at any depth) for npm, Yarn
-   and pnpm, and `deps/` and `_build/` beside the lockfile for Mix. Files the repository's own ignore rules
-   cover are not listed by git and so are not looked at.
+6. Checks the tree: git's index is rebuilt from `base_sha` (so a flag the tool set on the index, such as
+   `assume-unchanged`, hides nothing) and `git status` must list nothing but the lockfile and the manifest. A
+   tracked file that differs is a failure; so is an untracked file that is not ignored by the repository,
+   **unless** it sits in a directory the tool is known to fill: `node_modules/`, `.pnpm-store/`,
+   `.yarn/cache/`, `.yarn/unplugged/`, `.yarn/install-state.gz` and `.yarn/build-state.yml` (at any depth) for
+   npm, Yarn and pnpm, and `deps/` and `_build/` beside the lockfile for Mix. Files the repository's own
+   ignore rules cover are not listed by git and so are not looked at. **This is a sanity check, not a
+   boundary.** The tool runs as the owner of `.git`, so one that rewrites git's own files (its config, its
+   attributes, a `.gitignore` that ignores itself, a replaced object) can hide a change from it. What bounds
+   the result is that nothing but the two named files is ever read back and returned, each only as a plain
+   file inside the tree.
 7. Reads the lockfile and the manifest again as the unprivileged user (a link, or anything that is not a
    plain file inside the tree, is refused, and root never opens a path the repository named), and checks
-   that **the lockfile names every requested package at the requested version**, whatever the tool said. One
-   that does not is a failure whose excerpt says which (for Mix it adds that the version constraint in
-   `mix.exs` may not allow it).
-8. Reports once and exits `0`; a refused upload exits `1`.
+   that **the lockfile names every requested package at the requested version**, whatever the tool said (for
+   Go the versions are read from `go.sum`). The names and versions the file lists are written once, in one
+   pass of a program of the unprivileged user that the run's clock ends, and each requested package is one
+   whole-line lookup in that list, so the check costs the same for 1 package as for 50 and for a 16,000,000
+   byte file as for a small one; the clock is looked at before the list is built and before each lookup, and a
+   check that outlasts it is a `failed` that says the clock ran out. One package that is not listed is a
+   failure whose excerpt says which (for Mix it adds that the version constraint in `mix.exs` may not allow
+   it). A file that changed and that the platform would refuse (empty, holding a NUL byte or not valid UTF-8) is
+   a `failed` that says so, not sent.
+8. Reports once and exits `0`; a refused upload exits `1`. An answer of 409, 413, 415 or 422 to the result is
+   final and is not retried (the run has ended on the platform's side); a network error or a 5xx is retried
+   twice more after two seconds each.
 
 The command table, keyed by the lockfile's file name. `<dir>` is the lockfile's directory (when it is not the
 root of the repository the command is started as `env --chdir=<dir> ...`), `<specs>` is `name@version` for
@@ -731,15 +750,19 @@ each update, and `--` ends the options wherever the tool has it:
 | `package-lock.json` | `npm` | `npm install --package-lock-only --ignore-scripts --no-audit --no-fund -- <specs>`, then, for the packages the manifest does not name itself, `npm uninstall --package-lock-only --ignore-scripts --no-audit --no-fund -- <names>` |
 | `yarn.lock` (Yarn 1) | `npm` | `yarn upgrade --ignore-scripts --ignore-engines --non-interactive --no-progress -- <specs>` |
 | `yarn.lock` (Berry) | `npm` | `yarn up --recursive --mode=update-lockfile -- <specs>` |
-| `pnpm-lock.yaml` | `npm` | `pnpm update --lockfile-only --ignore-scripts -- <specs>` |
-| `go.sum` | `Go` | `go get -- <name>@v<version>...`, then `go mod tidy` |
+| `pnpm-lock.yaml` | `npm` | `pnpm update --lockfile-only --ignore-scripts --ignore-pnpmfile -- <specs>` |
+| `go.mod` (with the `go.sum` beside it) | `Go` | `go get -- <name>@v<version>...`, then `go mod tidy` |
 | `mix.lock` | `Hex` | `mix deps.update -- <names>` (the version comes from the manifest's constraint) |
 | `composer.lock` | `Packagist` | `composer update --no-scripts --no-plugins --no-install --no-interaction --no-progress --ignore-platform-reqs --with-dependencies --with <name>:<version>... -- <names>` |
 
 The Yarn flavour is read from the lockfile as cloned (`__metadata:` is Berry, `# yarn lockfile v1` is Yarn 1;
 anything else is refused). `npm install` makes a package the manifest does not name a direct dependency of
 the project, so those packages are uninstalled again in the second command: the lockfile keeps the version it
-was moved to and the manifest is back as it was. A package no dependent can use at the requested version is
+was moved to and the manifest is back as it was. **A package counts as the manifest's own when any table that
+declares a dependency of the project names it: `dependencies`, `devDependencies`, `optionalDependencies`,
+`peerDependencies`, or the list `bundleDependencies` or `bundledDependencies`.** Such a package is never
+uninstalled (an uninstall would take its declaration out of the manifest with it), and its range follows the
+move like a direct dependency's. A package no dependent can use at the requested version is
 gone from the lockfile after it, and the check in step 7 reports it. For a package the manifest does name,
 the manifest's range follows (npm and Yarn 1 write it). Yarn 1 has no lockfile-only mode and installs into
 `node_modules/`, which step 6 allows. When a second command exists (npm, Go) it runs only when the first
@@ -752,20 +775,33 @@ URL or a path where a name goes, and a value with a control character is refused
 | | Name | Version |
 | --- | --- | --- |
 | npm, Yarn, pnpm | `^(@[A-Za-z0-9][A-Za-z0-9._~-]*/)?[A-Za-z0-9][A-Za-z0-9._~-]*$`, at most 214 characters | `^[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?([+][0-9A-Za-z][0-9A-Za-z.-]*)?$`, at most 64 |
-| Go | `^[A-Za-z0-9][A-Za-z0-9-]*([.][A-Za-z0-9-]+)+(/[A-Za-z0-9][A-Za-z0-9._~-]*)*$` (a dotted first element, as a module path has), at most 214 | `^[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?([+]incompatible)?$` (a single leading `v` is accepted and dropped; the command gets `v<version>`), at most 64 |
+| Go | `^[A-Za-z0-9][A-Za-z0-9-]*([.][A-Za-z0-9-]+)+(/[A-Za-z0-9]([A-Za-z0-9._~-]*[A-Za-z0-9_~-])?)*$` (a dotted first element, as a module path has; no element ends in a dot, and no `..` anywhere, so `example.com/x...` is a package pattern and is refused), at most 214 | `^[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?([+]incompatible)?$` (a single leading `v` is accepted and dropped; the command gets `v<version>`), at most 64 |
 | Mix | `^[a-z][a-z0-9_]*$` | as npm |
-| Composer | `^[a-z0-9]([a-z0-9._-]*[a-z0-9])?/[a-z0-9]([a-z0-9._-]*[a-z0-9])?$` | as npm |
+| Composer | `^[a-z0-9]([a-z0-9._-]*[a-z0-9])?/[a-z0-9]([a-z0-9._-]*[a-z0-9])?$` | `^[0-9]+([.][0-9]+){1,3}(-[0-9A-Za-z][0-9A-Za-z.-]*)?([+][0-9A-Za-z][0-9A-Za-z.-]*)?$` (two to four numbers, as Composer versions have), at most 64 |
 
 **Scripts are off, by flag and by environment.** Beside the flags above, every tool is given, after the image's
 own `step.env` lines (so they win), `npm_config_ignore_scripts=true` for npm, Yarn and pnpm,
-`YARN_ENABLE_SCRIPTS=false`, `YARN_IGNORE_PATH=1` (Yarn Berry's `yarnPath` in the repository is not run) and
-`YARN_ENABLE_IMMUTABLE_INSTALLS=false` for Yarn, `npm_config_frozen_lockfile=false` for pnpm,
+`npm_config_git=git` for npm (the program npm runs for a git dependency, which a project's `.npmrc` may name
+itself), `npm_config_ignore_pnpmfile=true` (and the flag `--ignore-pnpmfile`) for pnpm,
+`COREPACK_ENV_FILE=0` for pnpm and Yarn (Corepack reads no `.corepack.env` of the project),
+`YARN_ENABLE_SCRIPTS=false`, `YARN_IGNORE_PATH=1` (the `yarnPath` of Yarn Berry and the `yarn-path` of
+Yarn 1 in the repository are not run) and `YARN_ENABLE_IMMUTABLE_INSTALLS=false` for Yarn,
+`npm_config_frozen_lockfile=false` for pnpm,
 `GOTOOLCHAIN=local` (a `go.mod` that needs a newer Go fails instead of downloading one), `GOWORK=off` and
 `GOFLAGS=-buildvcs=false -mod=mod` for Go, and `COMPOSER_NO_PLUGINS=1`, `COMPOSER_NO_INTERACTION=1` and
 `COMPOSER_NO_AUDIT=1` for Composer. An environment variable outranks a project's own `.npmrc` or
-`.yarnrc.yml`. Mix and Composer read the repository's `mix.exs` and `composer.json`, which is the
-repository's own code run as the unprivileged user, as any command of a run is, which is why the tool never
-has more than the `setup` credential and the unprivileged user.
+`.yarnrc.yml`.
+
+**Which of these tools can still run the repository's code, said plainly.** Mix and Composer read the
+repository's `mix.exs` and `composer.json`, which is the repository's own code; Yarn Berry loads the
+`plugins:` its `.yarnrc.yml` lists, which are repository JavaScript, and `YARN_IGNORE_PATH` covers `yarnPath`
+only; a `package.json` can name the package manager Corepack fetches. The pins above close what could be
+closed (the pnpmfile, npm's git program, `.corepack.env`, install scripts, Composer plugins), and the list
+is not claimed to be complete. All of it runs as the unprivileged user, in the run's own session, with the
+`setup` credential and no other, which is exactly what the setup commands of a run and a session already are
+allowed, so a lockfile run gives repository code nothing it did not have: the clone token is gone from the
+runner and revoked before the tool starts, and the runner's own credential, the result URL and the
+end-of-clone URL are not in the tool's environment.
 
 The result, `PUT` once to `result_url` as `Content-Type: application/json` with `Content-Encoding: gzip`
 (compact JSON, compressed; a repeated upload follows the one-time rules of "Session mode"):
@@ -776,16 +812,23 @@ The result, `PUT` once to `result_url` as `Content-Type: application/json` with 
   "status": "ok",
   "files": [{"path": "web/package-lock.json", "content_base64": "..."}],
   "excerpt": "the tail of the tool's output",
-  "runner": {"runtime": "node", "version": 5},
+  "runner": 5,
   "runner_error": "only when the runner could not do it"
 }
 ```
 
+`runner` is the number of the runner's version, not the object the other modes send. The platform's reader
+takes `schema` 1, one of the three `status` words and a `files` list of at most two entries whose `path` is
+exactly one of the two paths the bootstrap named, each at most once.
+
 * `status` is `ok` (the lockfile names every requested package at its version and at least one of the two
   files changed), `unchanged` (it already did and neither file changed: `files` is empty) or `failed`.
 * `files` holds **only a file that changed**, at most the lockfile and the manifest, each at its given path,
-  each at most 16,000,000 bytes, base64 without line breaks. It is empty unless `status` is `ok`.
-* `excerpt` is the tail of the tool's output (at most 3,500 characters, control characters removed, with any
+  each non-empty UTF-8 text with no NUL byte and at most 16,000,000 bytes, base64 without line breaks. **It is
+  `[]` unless `status` is `ok`**: a `failed` and an `unchanged` result never carry a file. For Go the two
+  files are `go.mod` and `go.sum`.
+* `excerpt` is the tail of the tool's output (at most 2,000 characters, which is all the platform keeps, so
+  the tail that says why is what arrives; control characters removed, with any
   credential the run holds replaced by `[credential]`), or for a refusal the sentence that says why.
 * `runner_error` is present exactly when the runner could not do it or what the tool left cannot be
   trusted: a refused bootstrap, a clone that failed, a platform that did not take the end-of-clone message, a
@@ -793,9 +836,14 @@ The result, `PUT` once to `result_url` as `Content-Type: application/json` with 
   another file changed, a file over the bound, the clock, the output cap, a missing tool) is a `failed` with
   an `excerpt` and no `runner_error`. **A failed result is never "nothing to change."**
 * The compressed body is at most 20,000,000 bytes. A result that would be larger is sent as a `failed` with no
-  files and an excerpt that says so. The platform's endpoint takes that much, and the body of two files of
-  16,000,000 bytes inflates to about 43 MB.
-* The result holds no token and no URL. `runner.version` is the runner's own.
+  files and an excerpt that says so. The platform's endpoint takes that much (and 48,000,000 bytes inflated:
+  the body of two files of 16,000,000 bytes inflates to about 43 MB).
+* The result is sent once, after the platform has answered 200 to the end-of-clone message (a result sent
+  before it is refused 409). The answers to it: 200 recorded; 404 a URL that is not the run's; 409 the URL was
+  used, the run ended, was paused or excluded, or the message of the end of the clone was not received; 410 the
+  URL expired; 413 over the size; 415 an encoding other than gzip or plain JSON; 422 not the shape above (the
+  run ends on any 413, 415 or 422); 426 a runner older than 5. 409, 413, 415 and 422 are final for the runner.
+* The result holds no token and no URL. `runner` is the runner's own version.
 
 ## Running it in your own account
 
