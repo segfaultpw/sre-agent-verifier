@@ -291,11 +291,12 @@ can reach nothing but the egress proxy, and the proxy admits a request only with
 platform lists as live for the host asked for. The secrets are per run or session, random,
 and stored only as hashes on the platform:
 
-* Before the bootstrap is claimed the runner authenticates to the proxy as `run:<id>` or
-  `session:<id>` (read from its own bootstrap URL, the path
-  `.../verifier/<id>/<signature>/bootstrap` or `.../verifier/sessions/<id>/<signature>/bootstrap`)
-  with the URL's `<signature>` segment as the secret. That reaches the platform host and
-  nothing else.
+* Before the bootstrap is claimed the runner authenticates to the proxy as `<kind>:<id>` (read from
+  its own bootstrap URL) with the URL's `<signature>` segment as the secret. The path says the kind:
+  `.../verifier/<id>/<signature>/bootstrap` is a `run`, and the same with `sessions/` or `scans/` in front
+  of the id is a `session` or a `scan` (`run:<id>`, `session:<id>`, `scan:<id>`). A URL that has none of
+  those shapes ends the runner with exit `1` before anything is sent. That credential reaches the platform
+  host and nothing else.
 * The bootstrap's `proxy` object holds `user`, `runner` and `setup`. The runner's own
   requests (the clone, every request to the platform) use `user` and `runner`, through
   `curl --config` and git's environment configuration, never on a command line and never in
@@ -318,7 +319,7 @@ and stored only as hashes on the platform:
   reach the network. A session bootstrap that carries `proxy` and no `setup_done_url` is
   refused (reported on `ready_url` as a `runner_error`) before anything is cloned.
 * The proxy secret on the wire is HTTP Basic `Proxy-Authorization`, whose decoded value is
-  `<kind>:<id>:<secret>` with `<kind>` `run` or `session`; the proxy splits at the last
+  `<kind>:<id>:<secret>` with `<kind>` `run`, `session` or `scan`; the proxy splits at the last
   colon into the user `<kind>:<id>` and the secret. A secret therefore never contains a colon:
   every secret the platform mints (`runner`, `setup`, `checks`, and the bootstrap URL's
   signature) is URL-safe base64 without padding, the characters `A-Z a-z 0-9 - _`.

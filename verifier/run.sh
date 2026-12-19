@@ -1801,14 +1801,20 @@ scan_main() {
 if [ -n "$PROXY_ENDPOINT" ]; then
   # Until the bootstrap is claimed the only credential is the URL's own signature, good
   # for the platform host and nothing else.
-  BOOTSTRAP_RE='/verifier/(sessions/)?([^/?#]+)/([^/?#]+)/bootstrap([?#].*)?$'
+  # The path names what is being started: `/verifier/<id>/..` a run, and `sessions/`, `scans/` or
+  # `lockfiles/` before the id a session, a scan or a lockfile run. The proxy user is `<kind>:<id>`.
+  BOOTSTRAP_RE='/verifier/((sessions|scans|lockfiles)/)?([^/?#]+)/([^/?#]+)/bootstrap([?#].*)?$'
   if [[ "$BOOTSTRAP_URL" =~ $BOOTSTRAP_RE ]]; then
-    pre_kind=run
-    if [ -n "${BASH_REMATCH[1]}" ]; then pre_kind=session; fi
-    proxy_url "$pre_kind:${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}"
+    case "${BASH_REMATCH[2]}" in
+      sessions) pre_kind=session ;;
+      scans) pre_kind=scan ;;
+      lockfiles) pre_kind=lockfile ;;
+      *) pre_kind=run ;;
+    esac
+    proxy_url "$pre_kind:${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"
     RUNNER_PROXY_URL=$REPLY
   else
-    log "the bootstrap URL names no run or session, so the proxy cannot be authenticated to"
+    log "the bootstrap URL names no run, session, scan or lockfile run, so the proxy cannot be authenticated to"
     exit 1
   fi
 fi
