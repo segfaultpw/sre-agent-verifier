@@ -146,6 +146,9 @@ grep -qxF "mcp==$mcp_locked \\" "$here/semgrep.lock" ||
 expected_mismatch="semgrep $semgrep has requirement mcp==$mcp_required, but you have mcp $mcp_locked."
 check_status=0
 check_output=$("$py" -I -m pip --isolated --disable-pip-version-check check 2>&1) || check_status=$?
+if [ "$check_status" -eq 0 ] && [ "$check_output" = "No broken requirements found." ]; then
+  check_output=
+fi
 if [ "$check_status" -ne 0 ] || [ -n "$check_output" ]; then
   if [ "$check_output" != "$expected_mismatch" ]; then
     printf '%s\n' "$check_output" >&2

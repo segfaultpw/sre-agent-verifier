@@ -338,6 +338,11 @@ class Platform:
                             if problem:
                                 status = 422
                                 platform.record(refused=problem)
+                            # The platform takes a `failed` result before the end-of-clone message (a refusal made
+                            # before anything is cloned) and refuses `ok` and `unchanged` there with 409.
+                            if not problem and not platform.setup_done_done and decoded.get("status") != "failed":
+                                status = 409
+                                platform.record(refused="a result before the end-of-clone message")
                     if status != 200:
                         self._json(status, {"error": "refused"})
                     else:

@@ -2442,6 +2442,9 @@ lockfile_main() {
     fi
     count=$((count + 1))
     if [ "$count" -le 5 ]; then bad+="${bad:+, }${path:0:120}"; fi
+    if [ "$((count % 10000))" -eq 0 ] && [ "$SECONDS" -ge "$DEADLINE" ]; then
+      lockfile_failed "$LOCKFILE_CLOCK_SENTENCE"
+    fi
   done <"$OUT/tree-changes.z"
   if [ "$count" -gt 0 ]; then
     lockfile_failed "the command changed files other than the lockfile and its manifest ($count: $bad), so its result was not used"

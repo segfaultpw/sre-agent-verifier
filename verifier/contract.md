@@ -838,8 +838,9 @@ exactly one of the two paths the bootstrap named, each at most once.
 * The compressed body is at most 20,000,000 bytes. A result that would be larger is sent as a `failed` with no
   files and an excerpt that says so. The platform's endpoint takes that much (and 48,000,000 bytes inflated:
   the body of two files of 16,000,000 bytes inflates to about 43 MB).
-* The result is sent once, after the platform has answered 200 to the end-of-clone message (a result sent
-  before it is refused 409). The answers to it: 200 recorded; 404 a URL that is not the run's; 409 the URL was
+* The result is sent once. An `ok` or `unchanged` result is sent after the platform has answered 200 to the
+  end-of-clone message (one sent before it is refused 409); a `failed` result with no files may be sent before
+  it, which is how a refusal made before anything is cloned is reported. The answers to it: 200 recorded; 404 a URL that is not the run's; 409 the URL was
   used, the run ended, was paused or excluded, or the message of the end of the clone was not received; 410 the
   URL expired; 413 over the size; 415 an encoding other than gzip or plain JSON; 422 not the shape above (the
   run ends on any 413, 415 or 422); 426 a runner older than 5. 409, 413, 415 and 422 are final for the runner.
