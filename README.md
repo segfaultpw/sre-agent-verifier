@@ -56,6 +56,16 @@ clone token is revoked before semgrep starts, and nothing is written back to the
 semgrep is in every image, installed from hash-locked files (`verifier/semgrep/`), with its own
 Python under `/opt/semgrep` that your repository's commands do not see.
 
+Since runner version 5 the same image can also run a **lockfile run**: one clone at a pinned commit and one
+package manager command, chosen by the runner itself from a table keyed by the lockfile's file name (npm,
+Yarn, pnpm, Go, Mix and Composer), that moves named packages to named versions in one lockfile. The
+bootstrap carries no command, only names and versions, and each one is checked against a strict pattern for
+its ecosystem before anything is cloned or run and passed to the tool as a separate argument. Install and
+lifecycle scripts are off by flag and by environment variable, the tool runs as the same unprivileged user
+with only the registries of its runtime reachable, and the runner returns the lockfile and its manifest
+(only what changed, never more than those two files, and nothing at all when any other tracked file
+changed). The result is checked against the lockfile itself, not the tool's exit status.
+
 The runner is root and a repository's commands are not, so it never executes anything those
 commands could have written: everything it runs as root is looked up on one fixed `PATH`, set
 before its first command and never taken from the image, and it refuses to start (exit `2`)
@@ -96,8 +106,11 @@ python images, the scanner exception), the scripts the Dockerfiles run, this rep
 workflow, and the runner's session mode and network rule (`run.sh` driven against a loopback
 platform and a local proxy, in `tests/test_session.py` and `tests/test_session_network.py`),
 and that the runner never executes a program the repository could have planted
-(`tests/test_root_path.py`), and scan mode (`tests/test_scan.py`), the semgrep install
-(`tests/test_semgrep.py`) and the copy of the platform's shared rule fixtures
+(`tests/test_root_path.py`), and scan mode (`tests/test_scan.py`), lockfile mode
+(`tests/test_lockfile.py` against a stand-in for each package manager, `tests/test_lockfile_real_tools.py`
+against the real npm, Yarn 1, pnpm and Go on a local registry, when the host has them, and
+`tests/test_bootstrap_proxy_user.py` for the proxy user derived from each kind of bootstrap URL), the
+semgrep install (`tests/test_semgrep.py`) and the copy of the platform's shared rule fixtures
 (`tests/test_sync_fixtures.py`).
 They need `bash`, `git`, `jq`, `curl`, `openssl` and `tar`; set
 `VERIFIER_TESTS_REQUIRE_TOOLS=1` to fail instead of skip when one is missing. The publishing

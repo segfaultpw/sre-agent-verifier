@@ -145,11 +145,11 @@ class ScanReportTest(ScanCase):
     def test_bootstrap_asks_for_runner_4_and_the_report_is_the_scan_shape(self):
         platform, done = self.scan([("sre-timeouts", "src/app.py", 3, 3, "no timeout")])
         self.assertRunnerOk(done)
-        self.assertEqual([e["query"] for e in platform.requests("GET", "/bootstrap")], ["runner=4"])
+        self.assertEqual([e["query"] for e in platform.requests("GET", "/bootstrap")], ["runner=5"])
         result = self.report(platform)
         self.assertEqual(sorted(result), ["files_scanned", "findings", "runner", "schema", "truncated"])
         self.assertEqual(result["schema"], 1)
-        self.assertEqual(result["runner"], {"runtime": "node", "version": 4})
+        self.assertEqual(result["runner"], {"runtime": "node", "version": 5})
         self.assertEqual(result["files_scanned"], 1)
         self.assertFalse(result["truncated"])
         (finding,) = result["findings"]
@@ -264,7 +264,7 @@ class ScanReportTest(ScanCase):
         if os.environ.get("VERIFIER_UPDATE_FIXTURES") == "1":
             sample.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
         self.assertEqual(report, json.loads(sample.read_text()))
-        self.assertEqual(report["runner"], {"runtime": "python", "version": 4})
+        self.assertEqual(report["runner"], {"runtime": "python", "version": 5})
         self.assertEqual(len(report["findings"]), 5)
 
     def test_a_scan_with_nothing_found_reports_an_empty_list_and_the_files_it_read(self):
@@ -514,7 +514,7 @@ class ScanFailureTest(ScanCase):
         self.assertEqual(result["findings"], [])
         self.assertEqual(result["files_scanned"], 0)
         self.assertFalse(result["truncated"])
-        self.assertEqual(result["runner"]["version"], 4)
+        self.assertEqual(result["runner"]["version"], 5)
         return result
 
     def test_semgrep_not_installed_is_said_so_and_is_no_finding(self):

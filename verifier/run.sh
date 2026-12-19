@@ -4,6 +4,9 @@
 # clone, until the platform ends the session (see "Session mode" in verifier/contract.md).
 # Version 4 adds scan mode: one clone at a pinned commit, the platform's rule pack run over it by
 # semgrep as the unprivileged user with no network, and the findings reported (see "Scan mode").
+# Version 5 adds lockfile mode: one clone at a pinned commit, one package manager command the runner
+# chooses itself (never one the bootstrap carries) to move named packages to named versions in a
+# lockfile, and the lockfile and its manifest reported back (see "Lockfile mode").
 # The contract it implements is verifier/contract.md; read that first.
 #
 # Trust model in one paragraph: this script holds a read-only token and a one-time
@@ -71,7 +74,7 @@ if [ -n "${VERIFIER_PROXY_URL:-}" ]; then
     exit 2
   fi
 fi
-RUNNER_VERSION=4
+RUNNER_VERSION=5
 
 EXCERPT_FLOOR=400
 RESULT_BUDGET=56000
@@ -91,7 +94,7 @@ fi
 # unprivileged user cannot change a root-owned directory later.) ipcrm is optional, and checked
 # when the image has it.
 ROOT_TOOLS=(
-  base64 cat chmod chown comm cp curl cut date env find getent git grep head id install jq
+  base64 cat chmod chown comm cp curl cut date env find getent git grep gzip head id install jq
   mkdir mkfifo mv readlink realpath rm sed setpriv setsid sleep sort stat tail timeout tr
   wc xargs
 )
@@ -216,6 +219,9 @@ for name in "${PROXY_VARS[@]}"; do
   if [ -n "${!name:-}" ]; then TASK_PROXY_ENV+=("$name=${!name}"); fi
 done
 IMAGE_ENV=()
+# What a mode adds to the environment of every command it runs, after the image's own lines (so it
+# wins). Empty except in lockfile mode.
+MODE_ENV=()
 if [ -r "$STEP_ENV_FILE" ]; then
   while IFS= read -r line; do
     case "$line" in
@@ -298,7 +304,7 @@ use_step_env() {
         "NO_PROXY=localhost,127.0.0.1,::1" "no_proxy=localhost,127.0.0.1,::1")
       ;;
   esac
-  STEP_ENV=("${BASE_ENV[@]}" "${IMAGE_ENV[@]}")
+  STEP_ENV=("${BASE_ENV[@]}" "${IMAGE_ENV[@]}" "${MODE_ENV[@]}")
   STEP_PROXY_ENV=("${proxy_env[@]}")
   if [ -n "$SANDBOX_UID" ]; then
     SANDBOX_PREFIX=(setpriv --reuid="$SANDBOX_UID" --regid="$SANDBOX_GID" --clear-groups
@@ -443,9 +449,13 @@ tail_of() { tail -c 3500 "$1" 2>/dev/null | tr -d '\000'; }
 # STEP_ERR_LOG names a file for its standard error (capped at STEP_ERR_CAP) instead of folding
 # the two together. Scan mode needs both: semgrep's JSON is on standard output and is read
 # whole, so a line of its progress must not land in it. Both are empty for every other step.
+# STEP_ARGV, when it holds anything, replaces COMMAND: the step is that program and those arguments,
+# started with `exec "$@"` and never read by a shell as text. Lockfile mode needs it, because the
+# names it passes come from a customer's lockfile.
 STEP_OUT_CAP=""
 STEP_ERR_LOG=""
 STEP_ERR_CAP=100000
+STEP_ARGV=()
 LAST_STATUS=""
 LAST_DURATION=0
 LAST_EXCERPT=""
@@ -470,6 +480,12 @@ run_step() {
 
   local started pid reader rc status size duration timed_out=0 spent=0 nap=0.05
   local out_cap=${STEP_OUT_CAP:-$MAX_OUTPUT_BYTES} err_fifo="" err_reader=""
+  local launch='while IFS= read -r -d "" kv <&3; do [ -n "$kv" ] && export "$kv"; done; exec 3<&-; exec "$BASH" -c "$1"'
+  local launch_args=("$cmd")
+  if [ "${#STEP_ARGV[@]}" -gt 0 ]; then
+    launch='while IFS= read -r -d "" kv <&3; do [ -n "$kv" ] && export "$kv"; done; exec 3<&-; exec "$@"'
+    launch_args=("${STEP_ARGV[@]}")
+  fi
   started=$(now_ms)
 
   # The output goes through a pipe the runner owns, read by `head`, which stops at the
@@ -493,10 +509,10 @@ run_step() {
   # descriptor 3, which the command's own shell reads and closes before it runs anything,
   # so they are on no command line, in no file and in no environment but the command's.
   if [ -n "$err_fifo" ]; then
-    (cd "$REPO" && exec setsid "${SANDBOX_PREFIX[@]}" "$BASH" -c 'while IFS= read -r -d "" kv <&3; do [ -n "$kv" ] && export "$kv"; done; exec 3<&-; exec "$BASH" -c "$1"' sh "$cmd" \
+    (cd "$REPO" && exec setsid "${SANDBOX_PREFIX[@]}" "$BASH" -c "$launch" sh "${launch_args[@]}" \
       </dev/null 3< <(printf '%s\0' "${STEP_PROXY_ENV[@]}")) >"$fifo" 2>"$err_fifo" &
   else
-    (cd "$REPO" && exec setsid "${SANDBOX_PREFIX[@]}" "$BASH" -c 'while IFS= read -r -d "" kv <&3; do [ -n "$kv" ] && export "$kv"; done; exec 3<&-; exec "$BASH" -c "$1"' sh "$cmd" \
+    (cd "$REPO" && exec setsid "${SANDBOX_PREFIX[@]}" "$BASH" -c "$launch" sh "${launch_args[@]}" \
       </dev/null 3< <(printf '%s\0' "${STEP_PROXY_ENV[@]}")) >"$fifo" 2>&1 &
   fi
   pid=$!
@@ -599,7 +615,7 @@ build_result() {
      + (if $runner_error == "" then {} else {runner_error: $runner_error} end)' >"$out"
 }
 
-# put_json CONFIG FILE: PUT FILE to the URL in the curl config CONFIG, again after two seconds
+# put_json CONFIG FILE [ENCODING]: PUT FILE to the URL in the curl config CONFIG, again after two seconds
 # on a network error or a 5xx (three attempts). Answers 0 for a 2xx; the last HTTP status
 # (000 for none) is left in PUT_CODE and the answer's body in $OUT/response.txt.
 # A 409 on a repeat is a 2xx lost on the way: the URL is one-time, an earlier attempt got no
@@ -608,11 +624,19 @@ build_result() {
 # carried something, is lost with it). A 409 on a first attempt is a refusal.
 PUT_CODE=000
 put_json() {
-  local config=$1 file=$2 attempt unanswered=no
+  local config=$1 file=$2 encoding=${3:-} attempt unanswered=no
+  local headers=(-H 'content-type: application/json') max_time=60
+  # A body that is already compressed says so; curl's own Expect header is not sent for it (a proxy
+  # or a platform that does not answer `100 Continue` would hold a body of many megabytes back), and
+  # it gets longer to go over the wire (up to 20 MB, against 64 KB for a result of a run).
+  if [ -n "$encoding" ]; then
+    headers+=(-H "content-encoding: $encoding" -H 'Expect:')
+    max_time=120
+  fi
   PUT_CODE=000
   for attempt in 1 2 3; do
-    PUT_CODE=$(curl -sS --config "$config" -o "$OUT/response.txt" -w '%{http_code}' --max-time 60 \
-      -X PUT -H 'content-type: application/json' --data-binary @"$file") || PUT_CODE=000
+    PUT_CODE=$(curl -sS --config "$config" -o "$OUT/response.txt" -w '%{http_code}' --max-time "$max_time" \
+      -X PUT "${headers[@]}" --data-binary @"$file") || PUT_CODE=000
     case "$PUT_CODE" in
       2??) return 0 ;;
       409)
@@ -1792,6 +1816,592 @@ scan_main() {
 }
 
 # ---------------------------------------------------------------------------
+# Lockfile mode (runner version 5). One clone at a pinned commit, then ONE package manager
+# command that the runner chooses itself, keyed by the lockfile's file name, to move the named
+# packages to the named versions, and the lockfile and its manifest reported back. Nothing in the
+# bootstrap is a command: it names an ecosystem, a lockfile, its manifest and a list of
+# {name, version}; every name and version is checked against a strict pattern for the ecosystem
+# BEFORE anything is cloned or run (they come from a customer's lockfile through the platform), a
+# value that fails is refused whole, and what passes is handed to the tool as separate arguments
+# of an argument vector, after `--` where the tool supports it. No shell reads any of it as text.
+#
+# The tool runs like every command does (the unprivileged user, its own session, a rebuilt
+# environment, ended with everything it started), in the `setup` phase: with the `setup` proxy
+# credential on the hosted verifier (the platform's answer to setup_done_url revokes the clone
+# token and, in this mode, keeps `setup` until the result is stored). Install and lifecycle
+# scripts are off by flag AND by environment variable for every tool that has them, and the
+# tool's own plugins (Composer's) are off. Mix and Composer read the repository's mix.exs and
+# composer.json, which is the repository's own code run as the unprivileged user, as any command
+# of a run is.
+#
+# What is trusted afterwards: nothing the tool could have written. The runner reads the two files
+# as the unprivileged user (a link or anything that is not a plain file inside the tree is
+# refused, and root never opens a path the repository named), compares them with copies it took
+# before the tool started, rebuilds git's index from the pinned commit so no flag the tool set
+# can hide a change, and reports ok only when no other tracked file differs.
+# ---------------------------------------------------------------------------
+LOCKFILE_MAX_UPDATES=50
+LOCKFILE_MAX_FILE_BYTES=16000000
+LOCKFILE_BODY_MAX_BYTES=20000000
+LOCKFILE_WALL_DEFAULT=600
+LOCKFILE_WALL_MAX=3600
+LOCKFILE_EXCERPT_CHARS=3500
+
+LOCKFILE_VALID='
+  ((.repo_url | type) == "string") and (.repo_url | length > 0)
+  and ((.base_sha | type) == "string") and (.base_sha | test("\\A([0-9a-f]{40}|[0-9a-f]{64})\\z"))
+  and ((.result_url | type) == "string") and (.result_url | length > 0)
+  and ((.setup_done_url | type) == "string") and (.setup_done_url | length > 0)
+  and (((.wall_clock_seconds // 600) | type) == "number")
+  and (((.max_output_bytes // 1000000) | type) == "number")
+  and ((.lockfile | type) == "object")
+  and ((.lockfile.ecosystem | type) == "string") and (.lockfile.ecosystem | length <= 20)
+  and ((.lockfile.lockfile_path | type) == "string") and (.lockfile.lockfile_path | length <= 300)
+  and ((.lockfile.manifest_path | type) == "string") and (.lockfile.manifest_path | length <= 300)
+  and ((.lockfile.updates | type) == "array") and (.lockfile.updates | length >= 1 and length <= 50)
+  and all(.lockfile.updates[]; (type == "object")
+       and ((.name | type) == "string") and (.name | length <= 300)
+       and ((.version | type) == "string") and (.version | length <= 100))
+'
+
+# Per ecosystem, what a package name and a version may look like. A value that does not match is
+# refused, never cleaned. None of them admits a leading dash, a colon, a space, a quote, a `$`, a
+# backtick, a backslash, a `..` segment, a URL or a path.
+LF_RE_NPM_NAME='^(@[A-Za-z0-9][A-Za-z0-9._~-]*/)?[A-Za-z0-9][A-Za-z0-9._~-]*$'
+LF_RE_GO_NAME='^[A-Za-z0-9][A-Za-z0-9-]*([.][A-Za-z0-9-]+)+(/[A-Za-z0-9][A-Za-z0-9._~-]*)*$'
+LF_RE_MIX_NAME='^[a-z][a-z0-9_]*$'
+LF_RE_COMPOSER_NAME='^[a-z0-9]([a-z0-9._-]*[a-z0-9])?/[a-z0-9]([a-z0-9._-]*[a-z0-9])?$'
+LF_RE_SEMVER='^[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?([+][0-9A-Za-z][0-9A-Za-z.-]*)?$'
+LF_RE_GO_VERSION='^[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?([+]incompatible)?$'
+LF_RE_PATH='^[A-Za-z0-9._@+~/-]+$'
+
+LF_ECO=""
+LF_TOOL=""
+LF_LOCK=""
+LF_MANIFEST=""
+LF_LOCK_BASE=""
+LF_MANIFEST_BASE=""
+LF_DIR="."
+LF_NAMES=()
+LF_VERSIONS=()
+LF_ARGV=()
+LF_ARGV_AFTER=()
+LF_WHY=""
+LF_PATHS_OUT=()
+LF_B64_OUT=()
+
+# lockfile_path_ok PATH: a plain relative path of safe characters, judged on its text alone (the
+# full check, against the tree, is safe_path, after the clone).
+lockfile_path_ok() {
+  local LC_ALL=C path=$1
+  [[ "$path" =~ $LF_RE_PATH ]] || return 1
+  case "$path" in
+    -* | /* | ../* | */../* | */.. | .. | ./* | */./* | */. | . | *//* | */) return 1 ;;
+    .git | .git/* | */.git | */.git/*) return 1 ;;
+  esac
+  return 0
+}
+
+# lockfile_plan: which tool and which manifest the lockfile's file name and the ecosystem mean.
+# Answers 0 with LF_TOOL, LF_MANIFEST_BASE and LF_DIR set, or 1 with LF_WHY.
+lockfile_plan() {
+  local expected
+  LF_LOCK_BASE=${LF_LOCK##*/}
+  if [[ "$LF_LOCK" == */* ]]; then LF_DIR=${LF_LOCK%/*}; else LF_DIR=.; fi
+  case "$LF_ECO:$LF_LOCK_BASE" in
+    npm:package-lock.json) LF_TOOL=npm LF_MANIFEST_BASE=package.json ;;
+    npm:yarn.lock) LF_TOOL=yarn LF_MANIFEST_BASE=package.json ;;
+    npm:pnpm-lock.yaml) LF_TOOL=pnpm LF_MANIFEST_BASE=package.json ;;
+    go:go.sum) LF_TOOL=go LF_MANIFEST_BASE=go.mod ;;
+    hex:mix.lock) LF_TOOL=mix LF_MANIFEST_BASE=mix.exs ;;
+    packagist:composer.lock) LF_TOOL=composer LF_MANIFEST_BASE=composer.json ;;
+    *)
+      LF_WHY="the lockfile ${LF_LOCK_BASE:-?} of the ecosystem ${LF_ECO:-?} is not one this runner regenerates"
+      return 1
+      ;;
+  esac
+  if [ "$LF_DIR" = . ]; then expected=$LF_MANIFEST_BASE; else expected=$LF_DIR/$LF_MANIFEST_BASE; fi
+  if [ "$LF_MANIFEST" != "$expected" ]; then
+    LF_WHY="the manifest of $LF_LOCK_BASE is $LF_MANIFEST_BASE in the same directory"
+    return 1
+  fi
+  return 0
+}
+
+# lockfile_check_updates ROWS: each row is `name<TAB>version`. Fills LF_NAMES and LF_VERSIONS with
+# the values the tool will be given (a Go version without its `v`), or answers 1 with LF_WHY.
+lockfile_check_updates() {
+  local LC_ALL=C name version seen=" " name_re version_re
+  LF_NAMES=() LF_VERSIONS=()
+  case "$LF_TOOL" in
+    npm | yarn | pnpm) name_re=$LF_RE_NPM_NAME version_re=$LF_RE_SEMVER ;;
+    go) name_re=$LF_RE_GO_NAME version_re=$LF_RE_GO_VERSION ;;
+    mix) name_re=$LF_RE_MIX_NAME version_re=$LF_RE_SEMVER ;;
+    composer) name_re=$LF_RE_COMPOSER_NAME version_re=$LF_RE_SEMVER ;;
+  esac
+  while IFS=$'\t' read -r name version; do
+    if [ "$LF_TOOL" = go ] && [[ "$version" == v* ]]; then version=${version#v}; fi
+    if [ "${#name}" -gt 214 ] || ! [[ "$name" =~ $name_re ]]; then
+      LF_WHY="a package name is not one the ecosystem allows, so nothing was run"
+      return 1
+    fi
+    if [ "${#version}" -gt 64 ] || ! [[ "$version" =~ $version_re ]]; then
+      LF_WHY="a package version is not an exact version of the ecosystem, so nothing was run"
+      return 1
+    fi
+    case "$seen" in *" $name "*)
+      LF_WHY="a package is named twice, so nothing was run"
+      return 1
+      ;;
+    esac
+    seen+="$name "
+    LF_NAMES+=("$name")
+    LF_VERSIONS+=("$version")
+  done <<<"$1"
+  if [ "${#LF_NAMES[@]}" -lt 1 ] || [ "${#LF_NAMES[@]}" -gt "$LOCKFILE_MAX_UPDATES" ]; then
+    LF_WHY="the update list is not 1 to $LOCKFILE_MAX_UPDATES packages"
+    return 1
+  fi
+}
+
+# lockfile_env: what the tool is given on top of the image's own lines, in MODE_ENV. Install and
+# lifecycle scripts are switched off here by environment as well as by flag, because a tool reads
+# a project's own configuration (an .npmrc, a .yarnrc.yml) and an environment variable outranks it.
+lockfile_env() {
+  MODE_ENV=()
+  case "$LF_TOOL" in
+    npm)
+      MODE_ENV=(npm_config_ignore_scripts=true npm_config_update_notifier=false npm_config_fund=false
+        npm_config_audit=false NODE_USE_ENV_PROXY=1)
+      ;;
+    pnpm)
+      MODE_ENV=(npm_config_ignore_scripts=true npm_config_frozen_lockfile=false npm_config_update_notifier=false
+        COREPACK_ENABLE_AUTO_PIN=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0 NODE_USE_ENV_PROXY=1)
+      ;;
+    yarn)
+      MODE_ENV=(npm_config_ignore_scripts=true YARN_ENABLE_SCRIPTS=false YARN_IGNORE_PATH=1
+        YARN_ENABLE_IMMUTABLE_INSTALLS=false COREPACK_ENABLE_AUTO_PIN=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+        NODE_USE_ENV_PROXY=1)
+      ;;
+    go) MODE_ENV=(GOTOOLCHAIN=local "GOFLAGS=-buildvcs=false -mod=mod" GOWORK=off) ;;
+    composer) MODE_ENV=(COMPOSER_NO_INTERACTION=1 COMPOSER_NO_AUDIT=1 COMPOSER_NO_PLUGINS=1) ;;
+  esac
+}
+
+# lockfile_command: LF_ARGV (and LF_ARGV_AFTER, a second command that runs only when the first
+# passed) for the tool, from LF_NAMES and LF_VERSIONS, which have been checked. The yarn flavour is
+# read from the lockfile as it was cloned ($OUT/lock-before).
+lockfile_command() {
+  local i specs=() names=() run=()
+  LF_ARGV=() LF_ARGV_AFTER=()
+  for i in "${!LF_NAMES[@]}"; do names+=("${LF_NAMES[$i]}"); done
+  if [ "$LF_DIR" != . ]; then run=(env "--chdir=$LF_DIR"); fi
+  case "$LF_TOOL" in
+    npm)
+      # Every package is installed, which moves it in the lockfile and, for one the manifest names,
+      # moves its range in the manifest. `npm install` also makes a package the manifest does NOT name
+      # (one only another package needs) a direct dependency of the project, so those are uninstalled
+      # again in a second command: the lockfile keeps the version it was moved to, and the manifest is
+      # back as it was. A package no dependent can use at that version is gone from the lockfile
+      # after it, which the check at the end reports.
+      local indirect=()
+      for i in "${!LF_NAMES[@]}"; do specs+=("${LF_NAMES[$i]}@${LF_VERSIONS[$i]}"); done
+      LF_ARGV=("${run[@]}" npm install --package-lock-only --ignore-scripts --no-audit --no-fund -- "${specs[@]}")
+      if jq -e 'type == "object"' "$OUT/manifest-before" >/dev/null 2>&1; then
+        for i in "${!LF_NAMES[@]}"; do
+          if ! jq -e --arg n "${LF_NAMES[$i]}" '[.dependencies, .devDependencies, .optionalDependencies] | any(type == "object" and has($n))' "$OUT/manifest-before" >/dev/null 2>&1; then
+            indirect+=("${LF_NAMES[$i]}")
+          fi
+        done
+        if [ "${#indirect[@]}" -gt 0 ]; then
+          LF_ARGV_AFTER=("${run[@]}" npm uninstall --package-lock-only --ignore-scripts --no-audit --no-fund -- "${indirect[@]}")
+        fi
+      fi
+      ;;
+    pnpm)
+      for i in "${!LF_NAMES[@]}"; do specs+=("${LF_NAMES[$i]}@${LF_VERSIONS[$i]}"); done
+      LF_ARGV=("${run[@]}" pnpm update --lockfile-only --ignore-scripts -- "${specs[@]}")
+      ;;
+    yarn)
+      for i in "${!LF_NAMES[@]}"; do specs+=("${LF_NAMES[$i]}@${LF_VERSIONS[$i]}"); done
+      if grep -q '^__metadata:' "$OUT/lock-before"; then
+        LF_ARGV=("${run[@]}" yarn up --recursive --mode=update-lockfile -- "${specs[@]}")
+      elif grep -q '^# yarn lockfile v1' "$OUT/lock-before"; then
+        LF_ARGV=("${run[@]}" yarn upgrade --ignore-scripts --ignore-engines --non-interactive --no-progress -- "${specs[@]}")
+      else
+        LF_WHY="the yarn.lock is neither a Yarn 1 nor a Yarn Berry lockfile"
+        return 1
+      fi
+      ;;
+    go)
+      for i in "${!LF_NAMES[@]}"; do specs+=("${LF_NAMES[$i]}@v${LF_VERSIONS[$i]}"); done
+      LF_ARGV=("${run[@]}" go get -- "${specs[@]}")
+      LF_ARGV_AFTER=("${run[@]}" go mod tidy)
+      ;;
+    mix)
+      LF_ARGV=("${run[@]}" mix deps.update -- "${names[@]}")
+      ;;
+    composer)
+      local withs=()
+      for i in "${!LF_NAMES[@]}"; do withs+=(--with "${LF_NAMES[$i]}:${LF_VERSIONS[$i]}"); done
+      LF_ARGV=("${run[@]}" composer update --no-scripts --no-plugins --no-install --no-interaction
+        --no-progress --ignore-platform-reqs --with-dependencies "${withs[@]}" -- "${names[@]}")
+      ;;
+  esac
+}
+
+# lockfile_set FILE OUTFILE: for a lockfile that is JSON, the sorted `name@version` of everything it
+# lists, in OUTFILE; answers 1 when it cannot be read.
+lockfile_set() {
+  case "$LF_LOCK_BASE" in
+    package-lock.json)
+      jq -r '
+        def v1: (.dependencies // {}) | to_entries[] | ({n: .key, v: .value.version}, (.value | v1));
+        ( [ (.packages // {}) | to_entries[] | select(.key != "")
+            | {n: (.value.name // (.key | sub("^.*node_modules/"; ""))), v: .value.version} ]
+          + [ v1 ] )
+        | .[] | select((.n | type) == "string" and (.v | type) == "string") | "\(.n)@\(.v)"' "$1" 2>/dev/null | LC_ALL=C sort -u >"$2"
+      [ "${PIPESTATUS[0]}" -eq 0 ]
+      ;;
+    composer.lock)
+      jq -r '[(.packages // [])[], (.["packages-dev"] // [])[]]
+        | .[] | select((.name | type) == "string" and (.version | type) == "string")
+        | "\(.name)@\(.version | ltrimstr("v"))"' "$1" 2>/dev/null | LC_ALL=C sort -u >"$2"
+      [ "${PIPESTATUS[0]}" -eq 0 ]
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# lockfile_names FILE NAME VERSION: whether the lockfile in FILE lists NAME at VERSION.
+lockfile_names() {
+  local file=$1 name=$2 version=$3 line rest in_entry=no
+  case "$LF_LOCK_BASE" in
+    package-lock.json | composer.lock) grep -qxF -- "$name@$version" "$OUT/lock-set" ;;
+    go.sum)
+      # A module a build uses has a `<module> v1.2.3 h1:` line and one `<module> v1.2.3/go.mod h1:`;
+      # one the build only reads the requirements of has the second alone. Either names the version.
+      grep -F -e "$name v$version " -e "$name v$version/go.mod " "$file" | while read -r module ver _; do
+        if [ "$module" = "$name" ] && { [ "$ver" = "v$version" ] || [ "$ver" = "v$version/go.mod" ]; }; then exit 7; fi
+      done
+      [ "${PIPESTATUS[1]}" -eq 7 ]
+      ;;
+    mix.lock) grep -qF -- "\"$name\": {:hex, :$name, \"$version\"," "$file" ;;
+    pnpm-lock.yaml)
+      while IFS= read -r line; do
+        line=${line#"${line%%[![:space:]]*}"}
+        line=${line//[\'\"]/}
+        line=${line#/}
+        for rest in "$name@$version" "$name/$version"; do
+          if [ "$line" = "$rest:" ] || [ "${line#"$rest"}" != "$line" ]; then
+            case "${line#"$rest"}" in '' | : | :* | '('* | _*) return 0 ;; esac
+          fi
+        done
+      done < <(grep -F -e "$name@$version" -e "$name/$version" "$file")
+      return 1
+      ;;
+    yarn.lock)
+      while IFS= read -r line; do
+        case "$line" in
+          '' | '#'*) in_entry=no ;;
+          [!\ ]*)
+            in_entry=no
+            line=${line//\"/}
+            line=${line%:}
+            case ", $line" in *", $name@"*) in_entry=yes ;; esac
+            ;;
+          '  version '* | '  version: '*)
+            if [ "$in_entry" = yes ]; then
+              rest=${line#'  version'}
+              rest=${rest#:}
+              rest=${rest# }
+              rest=${rest//\"/}
+              if [ "$rest" = "$version" ]; then return 0; fi
+            fi
+            ;;
+        esac
+      done <"$file"
+      return 1
+      ;;
+  esac
+}
+
+LOCKFILE_READ_SCRIPT='
+here=$(realpath -e .) || exit 1
+path=$1
+[ -f "$path" ] && [ ! -L "$path" ] || exit 3
+[ "$(realpath -e -- "$path" 2>/dev/null)" = "$here/$path" ] || exit 3
+size=$(stat -c %s -- "$path") || exit 1
+[ "$size" -le "$2" ] || exit 4
+exec cat -- "$path"
+'
+
+# lockfile_read PATH OUTFILE: the file as the unprivileged user reads it, into a file of root's.
+# Answers 0, 3 (not a plain file inside the tree), 4 (over the size bound) or another status.
+lockfile_read() {
+  local rc
+  OP_STDOUT="$2" sandbox_op "$BASH" -c "$LOCKFILE_READ_SCRIPT" bash "$1" "$LOCKFILE_MAX_FILE_BYTES"
+  rc=$?
+  OP_STDOUT=/dev/null
+  return "$rc"
+}
+
+# lockfile_cache PATH: an untracked path inside a directory the tool is known to fill (its
+# dependency tree or cache), which is not a change of the repository.
+lockfile_cache() {
+  local prefix
+  case "$LF_TOOL" in
+    npm | yarn | pnpm)
+      case "$1" in
+        node_modules/* | */node_modules/* | .pnpm-store/* | */.pnpm-store/* | .yarn/cache/* | */.yarn/cache/* | \
+          .yarn/unplugged/* | */.yarn/unplugged/* | .yarn/install-state.gz | */.yarn/install-state.gz | \
+          .yarn/build-state.yml | */.yarn/build-state.yml) return 0 ;;
+      esac
+      ;;
+    mix)
+      if [ "$LF_DIR" = . ]; then prefix=""; else prefix=$LF_DIR/; fi
+      case "$1" in "${prefix}deps/"* | "${prefix}_build/"*) return 0 ;; esac
+      ;;
+  esac
+  return 1
+}
+
+# lockfile_clean TEXT: TEXT without a credential this run holds and without control characters.
+lockfile_clean() {
+  local text=$1
+  if [ -n "$SETUP_CRED" ]; then text=${text//"$SETUP_CRED"/[credential]}; fi
+  if [ -n "$RUNNER_CRED" ]; then text=${text//"$RUNNER_CRED"/[credential]}; fi
+  printf '%s' "$text" | tr -d '\000-\010\013\014\016-\037\177'
+}
+
+# lockfile_body STATUS EXCERPT RUNNER_ERROR: the result JSON of the files collected so far, and its
+# compressed form, in $OUT.
+lockfile_body() {
+  jq -nc --slurpfile files "$OUT/lockfile-files.json" --arg status "$1" --arg excerpt "$2" \
+    --arg runner_error "$3" --arg runtime "$RUNTIME" --argjson version "$RUNNER_VERSION" \
+    '{schema: 1, status: $status, files: $files[0], excerpt: $excerpt,
+      runner: {runtime: $runtime, version: $version}}
+     + (if $runner_error == "" then {} else {runner_error: $runner_error} end)' >"$OUT/lockfile-result.json"
+  gzip -c -n "$OUT/lockfile-result.json" >"$OUT/lockfile-result.json.gz"
+}
+
+# lockfile_report STATUS EXCERPT [RUNNER_ERROR]: the result, compressed and uploaded once, and the
+# runner's end. The files are LF_PATHS_OUT, each with its base64 in the file of the same index of
+# LF_B64_OUT. A result with a `runner_error` is one where the tool did not run, or where what it
+# left cannot be trusted; its `files` is empty.
+lockfile_report() {
+  local verdict=$1 excerpt runner_error=${3:-} i body="$OUT/lockfile-result.json"
+  excerpt=$(lockfile_clean "$2")
+  if [ "${#excerpt}" -gt "$LOCKFILE_EXCERPT_CHARS" ]; then excerpt=${excerpt: -$LOCKFILE_EXCERPT_CHARS}; fi
+  if [ -n "$runner_error" ]; then LF_PATHS_OUT=() LF_B64_OUT=(); fi
+  printf '[]' >"$OUT/lockfile-files.json"
+  for i in "${!LF_PATHS_OUT[@]}"; do
+    jq -c --arg path "${LF_PATHS_OUT[$i]}" --rawfile content "${LF_B64_OUT[$i]}" \
+      '. + [{path: $path, content_base64: $content}]' "$OUT/lockfile-files.json" >"$OUT/lockfile-files.next" &&
+      mv "$OUT/lockfile-files.next" "$OUT/lockfile-files.json"
+  done
+  lockfile_body "$verdict" "$excerpt" "$runner_error"
+  if [ "$(wc -c <"$body.gz")" -gt "$LOCKFILE_BODY_MAX_BYTES" ]; then
+    # More than the platform takes: the files are not sent, and the report says why.
+    printf '[]' >"$OUT/lockfile-files.json"
+    verdict=failed
+    excerpt="the result is larger than the $LOCKFILE_BODY_MAX_BYTES bytes the platform takes, so the files were not sent"
+    lockfile_body "$verdict" "$excerpt" "$runner_error"
+  fi
+  if put_json "$RESULT_CONFIG" "$body.gz" gzip; then
+    log "result accepted"
+    exit 0
+  fi
+  case "$PUT_CODE" in 000 | 5??) ;; *) log "result refused ($PUT_CODE)" ;; esac
+  exit 1
+}
+
+# lockfile_refuse MESSAGE: the runner could not do it (or what the tool left cannot be trusted).
+lockfile_refuse() {
+  log "$1"
+  lockfile_report failed "$1" "$1"
+}
+
+# lockfile_failed EXCERPT: the tool ran and did not produce a lockfile that can be used.
+lockfile_failed() {
+  log "lockfile run failed"
+  lockfile_report failed "$1"
+}
+
+# lockfile_constraint_hint: for Mix, the one reason a requested version is not reached.
+lockfile_constraint_hint() {
+  if [ "$LF_TOOL" = mix ]; then printf '; the version constraint in mix.exs may not allow it'; fi
+}
+
+lockfile_main() {
+  local result_url wall_clock rows rc i name path after entry xy bad="" count
+  local lock_changed=no manifest_changed=no
+  json_string "$BOOTSTRAP_FILE" '.result_url'
+  result_url=$REPLY
+  if [ -z "$result_url" ]; then
+    log "the lockfile bootstrap names no result URL; nothing can be reported"
+    exit 1
+  fi
+  read_proxy_credentials "$BOOTSTRAP_FILE"
+  if ! curl_config "$RESULT_CONFIG" "$result_url"; then exit 1; fi
+  log "lockfile mode"
+
+  if [ -n "$PROXY_ENDPOINT" ] && [ -z "$PROXY_USER" ]; then
+    lockfile_refuse "the lockfile bootstrap carries no proxy credentials, so nothing can be fetched"
+  fi
+  if ! jq -e "$LOCKFILE_VALID" "$BOOTSTRAP_FILE" >/dev/null 2>&1; then
+    lockfile_refuse "the lockfile bootstrap is not what the contract says"
+  fi
+  if jq -e '[.lockfile.updates[] | .name, .version] | any(explode | any(. < 32 or . == 127))' "$BOOTSTRAP_FILE" >/dev/null 2>&1; then
+    lockfile_refuse "a package name or version holds a control character, so nothing was run"
+  fi
+  REPO_URL=$(jq -r '.repo_url' "$BOOTSTRAP_FILE")
+  REPO_TOKEN=$(jq -r '.repo_token // ""' "$BOOTSTRAP_FILE")
+  BASE_SHA=$(jq -r '.base_sha' "$BOOTSTRAP_FILE")
+  wall_clock=$(jq -r '(.wall_clock_seconds // 600) | floor' "$BOOTSTRAP_FILE")
+  MAX_OUTPUT_BYTES=$(jq -r '(.max_output_bytes // 1000000) | floor' "$BOOTSTRAP_FILE")
+  json_string "$BOOTSTRAP_FILE" '.setup_done_url'
+  SETUP_DONE_URL=$REPLY
+  LF_ECO=$(jq -r '.lockfile.ecosystem | ascii_downcase' "$BOOTSTRAP_FILE")
+  LF_LOCK=$(jq -r '.lockfile.lockfile_path' "$BOOTSTRAP_FILE")
+  LF_MANIFEST=$(jq -r '.lockfile.manifest_path' "$BOOTSTRAP_FILE")
+  rows=$(jq -r '.lockfile.updates[] | [.name, .version] | @tsv' "$BOOTSTRAP_FILE")
+  # The token has been read; the response that carried it is not kept.
+  rm -f "$BOOTSTRAP_FILE"
+
+  case "$wall_clock" in '' | *[!0-9]*) wall_clock=$LOCKFILE_WALL_DEFAULT ;; esac
+  if [ "$wall_clock" -lt 60 ]; then wall_clock=60; fi
+  if [ "$wall_clock" -gt "$LOCKFILE_WALL_MAX" ]; then wall_clock=$LOCKFILE_WALL_MAX; fi
+  case "$MAX_OUTPUT_BYTES" in '' | *[!0-9]* | 0) MAX_OUTPUT_BYTES=1000000 ;; esac
+  # The upload needs its own thirty seconds at the end.
+  DEADLINE=$((wall_clock - 30))
+  NETWORK=false
+
+  if [ -n "$RUNNER_ERROR" ]; then lockfile_refuse "$RUNNER_ERROR"; fi
+  if ! lockfile_path_ok "$LF_LOCK" || ! lockfile_path_ok "$LF_MANIFEST"; then
+    lockfile_refuse "the lockfile or its manifest names a path the runner refuses"
+  fi
+  if ! lockfile_plan; then lockfile_refuse "$LF_WHY"; fi
+  if ! lockfile_check_updates "$rows"; then lockfile_refuse "$LF_WHY"; fi
+  lockfile_env
+  use_step_env setup
+
+  if ! do_clone; then lockfile_refuse "the repository could not be cloned"; fi
+  # The clone token is gone from this process. The platform revokes it here, and the tool does not
+  # start unless the platform has taken the message. The `setup` credential is not revoked by it.
+  if ! setup_done; then lockfile_refuse "the platform did not accept the end of the clone, so no command was run"; fi
+  CHECKS_CRED=""
+  use_step_env setup
+  if ! safe_path "$LF_LOCK" || ! safe_path "$LF_MANIFEST"; then
+    lockfile_refuse "the lockfile or its manifest is not a plain file inside the repository"
+  fi
+  if [ "$LF_DIR" != . ] && ! safe_path "$LF_DIR"; then
+    lockfile_refuse "the lockfile's directory is not a plain directory inside the repository"
+  fi
+
+  # The two files as the commit has them, before anything has run.
+  for path in "$LF_LOCK" "$LF_MANIFEST"; do
+    if [ "$path" = "$LF_LOCK" ]; then name=lock-before; else name=manifest-before; fi
+    lockfile_read "$path" "$OUT/$name"
+    rc=$?
+    case "$rc" in
+      0) ;;
+      3) lockfile_refuse "$path is not a plain file inside the repository" ;;
+      4) lockfile_refuse "$path is larger than $LOCKFILE_MAX_FILE_BYTES bytes" ;;
+      124) lockfile_refuse "the wall clock was used up before the tool started" ;;
+      *) lockfile_refuse "$path could not be read" ;;
+    esac
+  done
+  if ! lockfile_command; then lockfile_refuse "$LF_WHY"; fi
+
+  STEP_ARGV=("${LF_ARGV[@]}")
+  run_step lockfile "" "" no no
+  STEP_ARGV=()
+  if [ "$LAST_STATUS" = pass ] && [ "${#LF_ARGV_AFTER[@]}" -gt 0 ]; then
+    STEP_ARGV=("${LF_ARGV_AFTER[@]}")
+    run_step lockfile "" "" no no
+    STEP_ARGV=()
+  fi
+  case "$LAST_STATUS" in
+    timeout) lockfile_failed "the command ran out of time: it was cut off by the run's clock" ;;
+    limit)
+      if [ "$LAST_LIMIT" = memory ]; then lockfile_failed "the command was killed, most likely for running out of memory"; fi
+      lockfile_failed "the command's output was over the limit of $MAX_OUTPUT_BYTES bytes, so it was cut off"
+      ;;
+  esac
+  if [ "$LAST_RC" = 127 ]; then lockfile_failed "the package manager is not installed in this image, so nothing was changed"; fi
+  if [ "$LAST_RC" != 0 ]; then lockfile_failed "the command failed (exit $LAST_RC): $LAST_EXCERPT"; fi
+
+  # No other tracked file may differ from the commit. The index is rebuilt from the pinned commit
+  # first, so a flag the tool set on a path (assume-unchanged, skip-worktree) hides nothing.
+  sandbox_op rm -f .git/index
+  rc=$?
+  if [ "$rc" -eq 0 ]; then sandbox_op "${GIT[@]}" read-tree --end-of-options "$BASE_SHA"; rc=$?; fi
+  if [ "$rc" -eq 0 ]; then
+    OP_STDOUT="$OUT/tree-changes.z" sandbox_op "${GIT[@]}" status --porcelain=v1 -z --untracked-files=all
+    rc=$?
+    OP_STDOUT=/dev/null
+  fi
+  if [ "$rc" -ne 0 ]; then lockfile_failed "the work tree could not be checked after the command"; fi
+  count=0
+  while IFS= read -r -d '' entry; do
+    xy=${entry:0:2}
+    path=${entry:3}
+    case "$xy" in R? | C?) IFS= read -r -d '' _ ;; esac
+    if [ "$xy" = '??' ]; then
+      if lockfile_cache "$path"; then continue; fi
+    elif [ "$path" = "$LF_LOCK" ] || [ "$path" = "$LF_MANIFEST" ]; then
+      continue
+    fi
+    count=$((count + 1))
+    if [ "$count" -le 5 ]; then bad+="${bad:+, }${path:0:120}"; fi
+  done <"$OUT/tree-changes.z"
+  if [ "$count" -gt 0 ]; then
+    lockfile_failed "the command changed files other than the lockfile and its manifest ($count: $bad), so its result was not used"
+  fi
+
+  for path in "$LF_LOCK" "$LF_MANIFEST"; do
+    if [ "$path" = "$LF_LOCK" ]; then name=lock-after; else name=manifest-after; fi
+    lockfile_read "$path" "$OUT/$name"
+    rc=$?
+    case "$rc" in
+      0) ;;
+      3) lockfile_failed "$path is no longer a plain file inside the repository" ;;
+      4) lockfile_failed "$path is now larger than $LOCKFILE_MAX_FILE_BYTES bytes, so it was not used" ;;
+      *) lockfile_failed "$path could not be read after the command" ;;
+    esac
+  done
+
+  # Every package asked for must be in the lockfile at the version asked for, whatever the tool said.
+  case "$LF_LOCK_BASE" in
+    package-lock.json | composer.lock)
+      if ! lockfile_set "$OUT/lock-after" "$OUT/lock-set"; then lockfile_failed "the lockfile the command left is not readable"; fi
+      ;;
+  esac
+  for i in "${!LF_NAMES[@]}"; do
+    if ! lockfile_names "$OUT/lock-after" "${LF_NAMES[$i]}" "${LF_VERSIONS[$i]}"; then
+      lockfile_failed "the lockfile does not list ${LF_NAMES[$i]} at ${LF_VERSIONS[$i]} after the command$(lockfile_constraint_hint)"
+    fi
+  done
+
+  for after in lock manifest; do
+    base64 -w0 "$OUT/$after-after" >"$OUT/$after-after.b64"
+    base64 -w0 "$OUT/$after-before" >"$OUT/$after-before.b64"
+  done
+  if [ "$(wc -c <"$OUT/lock-after.b64")" != "$(wc -c <"$OUT/lock-before.b64")" ] ||
+    [ "$(<"$OUT/lock-after.b64")" != "$(<"$OUT/lock-before.b64")" ]; then lock_changed=yes; fi
+  if [ "$(wc -c <"$OUT/manifest-after.b64")" != "$(wc -c <"$OUT/manifest-before.b64")" ] ||
+    [ "$(<"$OUT/manifest-after.b64")" != "$(<"$OUT/manifest-before.b64")" ]; then manifest_changed=yes; fi
+  LF_PATHS_OUT=() LF_B64_OUT=()
+  if [ "$lock_changed" = yes ]; then LF_PATHS_OUT+=("$LF_LOCK"); LF_B64_OUT+=("$OUT/lock-after.b64"); fi
+  if [ "$manifest_changed" = yes ]; then LF_PATHS_OUT+=("$LF_MANIFEST"); LF_B64_OUT+=("$OUT/manifest-after.b64"); fi
+  if [ "${#LF_PATHS_OUT[@]}" -eq 0 ]; then
+    lockfile_report unchanged "the lockfile already lists every package at the version asked for" ""
+  fi
+  lockfile_report ok "$LAST_EXCERPT"
+}
+
+# ---------------------------------------------------------------------------
 # The bootstrap: one GET of the one URL the task was started with. Everything the
 # task needs comes back over HTTPS and nothing of it was in the RunTask request. The
 # URL goes to curl through a file, like the result URL later. ?runner=3 tells the
@@ -1853,6 +2463,11 @@ fi
 
 if jq -e '.mode == "scan"' "$BOOTSTRAP_FILE" >/dev/null 2>&1; then
   scan_main
+  exit 0
+fi
+
+if jq -e '.mode == "lockfile"' "$BOOTSTRAP_FILE" >/dev/null 2>&1; then
+  lockfile_main
   exit 0
 fi
 

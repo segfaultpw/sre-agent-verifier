@@ -59,6 +59,14 @@
 #     afterwards, the platform was told the clone was over before semgrep started, no URL or secret
 #     is on any command line, and a rule pack semgrep refuses is a runner error, not a clean scan.
 #
+# Lockfile mode (runner version 5), as root with the real uid separation, in every image: a bootstrap
+# whose package name is an option for the package manager is refused before anything is cloned or run
+# (no end-of-clone message, no result but the refusal); and a valid bootstrap for a package manager the
+# image does not carry (npm everywhere but node, Mix in node) clones, is told the clone is over, starts
+# the argument vector the runner chose, and reports a failure that says the tool is not installed, as a
+# gzip result the platform inflated, with no URL or secret on any command line and none in the result.
+# The runner with real npm, Yarn, pnpm and Go, offline, is tests/test_lockfile_real_tools.py.
+#
 # The go image also has a toolchain floor: Go 1.26.10 or later (the release that fixes the
 # standard library advisories the scan reported), checked with `go version` in the image.
 #
@@ -233,7 +241,7 @@ session_cases() {
   # /run/lock is made writable for this case (the images make it unwritable, and a runtime may not).
   run_session "$tag" "$tmp" "$port" "$scenario" "$results" -e "VERIFIER_TEST_PRELUDE=chmod 1777 /run/lock"
   expect_all_pass "$results/ready.json" "the session boot"
-  jq -e '.baseline_green == true and .runner.version == 4' "$results/ready.json" >/dev/null || fail "the ready report is not green, version 4"
+  jq -e '.baseline_green == true and .runner.version == 5' "$results/ready.json" >/dev/null || fail "the ready report is not green, version 5"
   expect_all_pass "$results/result-1.json" "job 1"
   expect_all_pass "$results/result-2.json" "job 2 (a daemon from job 1 dead, the tree restored as the base commit)"
   expect_all_pass "$results/result-4.json" "job 4 (setup did not rerun)"
@@ -582,7 +590,7 @@ RULES
 
   [ -s "$results/result.json" ] || fail "no scan result was uploaded"
   jq -e '
-    .schema == 1 and .runner.version == 4 and (has("runner_error") | not) and .truncated == false
+    .schema == 1 and .runner.version == 5 and (has("runner_error") | not) and .truncated == false
     and .files_scanned == 2
     and ((.findings | map([.rule_id, .path, .start_line, .end_line, .text, .message]) | sort)
          == ([["sre-fixture-requests-timeout", "lib/bad.py", 2, 2, "requests.get(\"http://x\")\n", "requests call without a timeout"],
@@ -620,6 +628,101 @@ RULES
     jq . "$results/result.json" >&2
     fail "a rule pack semgrep refuses was not reported as a runner error"
   }
+}
+
+# run_lockfile TAG TMP PORT SCENARIO RESULTS: like run_scan, against a lockfile bootstrap (the path
+# is `lockfiles/l1`), with $TMP/lock-origin as the repository. RESULTS/scan/found holds any command
+# line that carried a URL or a secret.
+run_lockfile() {
+  local tag=$1 tmp=$2 port=$3 scenario=$4 results=$5
+  mkdir -p "$results/scan"
+  : >"$results/events.jsonl"
+  python3 "$here/test/fake_platform.py" --scenario "$scenario" --port "$port" --results "$results" --log "$results/events.jsonl" &
+  server_pid=$!
+  sleep 1
+  docker run --rm --network host \
+    -v "$tmp/lock-origin:/origin:ro" -v "$results/scan:/scan" \
+    -e "BOOTSTRAP_URL=http://127.0.0.1:$port/webhooks/verifier/lockfiles/l1/SIGSECRET/bootstrap" \
+    -e "AWS_SECRET_ACCESS_KEY=leak-aws" \
+    --entrypoint /bin/sh "$tag" -c '
+      ( while :; do cat /proc/[0-9]*/cmdline 2>/dev/null | tr "\000" "\n" | grep -a -e "127[.]0[.]0[.]1:" -e "ghs_contrac[t]" -e "SIGSECRE[T]" -e "leak-aw[s]" >>/scan/found; sleep 0.01; done ) >/dev/null 2>&1 &
+      exec /usr/local/bin/verifier-run' || fail "the runner exited non-zero on a lockfile run"
+  kill "$server_pid" 2>/dev/null || true
+  wait "$server_pid" 2>/dev/null || true
+  server_pid=""
+  if [ -s "$results/scan/found" ]; then
+    cat "$results/scan/found" >&2
+    fail "the scanner saw a URL or a secret of the lockfile run on a command line"
+  fi
+}
+
+# lockfile_cases RUNTIME TAG TMP: runner version 5's lockfile mode inside the image.
+lockfile_cases() {
+  local runtime=$1 tag=$2 tmp=$3
+  local origin="$tmp/lock-origin" sha results scenario port eco lock manifest
+  mkdir -p "$origin"
+  printf '{"name": "app", "lockfileVersion": 3, "requires": true, "packages": {"": {"name": "app"}}}\n' >"$origin/package-lock.json"
+  printf '{"name": "app"}\n' >"$origin/package.json"
+  printf '%%{\n}\n' >"$origin/mix.lock"
+  printf 'defmodule App.MixProject do\nend\n' >"$origin/mix.exs"
+  git -C "$origin" init -q -b main
+  git -C "$origin" add -A
+  git -C "$origin" -c user.email=t@t -c user.name=t commit -q -m base
+  sha=$(git -C "$origin" rev-parse HEAD)
+  docker run --rm -v "$origin:/o" busybox chown -R 0:0 /o >/dev/null
+
+  # A package name that is an option of the package manager: refused whole, nothing cloned, nothing run.
+  results=$(mktemp -d -p "$tmp")
+  scenario="$results/scenario.json"
+  port=$((20000 + RANDOM % 20000))
+  jq -n --arg sha "$sha" '{
+    bootstrap: {
+      mode: "lockfile", repo_url: "file:///origin", repo_token: "ghs_contract_read_only_token", base_sha: $sha,
+      result_url: "http://127.0.0.1:@PORT@/lockfile/result", setup_done_url: "http://127.0.0.1:@PORT@/lockfile/setup_done",
+      wall_clock_seconds: 300,
+      lockfile: {ecosystem: "npm", lockfile_path: "package-lock.json", manifest_path: "package.json",
+                 updates: [{name: "--registry=http://127.0.0.1:1/", version: "1.0.0"}]}}}' >"$scenario"
+  run_lockfile "$tag" "$tmp" "$port" "$scenario" "$results"
+  [ -s "$results/result.json" ] || fail "no lockfile result was uploaded for a refused bootstrap"
+  jq -e '.schema == 1 and .runner.version == 5 and .status == "failed" and .files == []
+         and (.runner_error | test("not one the ecosystem allows"))' "$results/result.json" >/dev/null || {
+    jq . "$results/result.json" >&2
+    fail "a package name that is an option of the package manager was not refused"
+  }
+  [ ! -s "$results/setup_done.json" ] || fail "a refused lockfile bootstrap was cloned"
+
+  # A valid bootstrap for a package manager this image does not carry.
+  if [ "$runtime" = node ]; then
+    eco=Hex lock=mix.lock manifest=mix.exs
+  else
+    eco=npm lock=package-lock.json manifest=package.json
+  fi
+  results=$(mktemp -d -p "$tmp")
+  scenario="$results/scenario.json"
+  port=$((20000 + RANDOM % 20000))
+  jq -n --arg sha "$sha" --arg eco "$eco" --arg lock "$lock" --arg manifest "$manifest" '{
+    bootstrap: {
+      mode: "lockfile", repo_url: "file:///origin", repo_token: "ghs_contract_read_only_token", base_sha: $sha,
+      result_url: "http://127.0.0.1:@PORT@/lockfile/result", setup_done_url: "http://127.0.0.1:@PORT@/lockfile/setup_done",
+      wall_clock_seconds: 300,
+      lockfile: {ecosystem: $eco, lockfile_path: $lock, manifest_path: $manifest,
+                 updates: [{name: "leaf", version: "1.2.0"}]}}}' >"$scenario"
+  run_lockfile "$tag" "$tmp" "$port" "$scenario" "$results"
+  [ -s "$results/result.json" ] || fail "no lockfile result was uploaded"
+  jq -e '.schema == 1 and .runner.version == 5 and .status == "failed" and .files == [] and (has("runner_error") | not)
+         and (.excerpt | test("not installed in this image"))' "$results/result.json" >/dev/null || {
+    jq . "$results/result.json" >&2
+    fail "a package manager the image does not carry was not reported as such"
+  }
+  jq -e -s '[.[] | select(.method == "PUT") | .path | split("/") | last] == ["setup_done", "result"]
+            and ([.[] | select(.method == "PUT" and (.path | endswith("/result")))] | length == 1)
+            and ([.[] | select(.method == "PUT" and (.path | endswith("/result")))][0].encoding == "gzip")' "$results/events.jsonl" >/dev/null || {
+    jq -s . "$results/events.jsonl" >&2
+    fail "the end-of-clone message did not come before a gzip result"
+  }
+  if grep -q 'ghs_contract_read_only_token\|leak-aws\|127.0.0.1\|SIGSECRET\|/origin' "$results/result.json"; then
+    fail "a secret or a path leaked into the lockfile result"
+  fi
 }
 
 # corpus_cases TAG: the platform's shared static analysis corpus (verifier/test/corpus, copied by
@@ -915,6 +1018,7 @@ sleep 0.5'
   trust_cases "$tag"
   semgrep_cases "$runtime" "$tag" "$tmp"
   scan_cases "$tag" "$tmp"
+  lockfile_cases "$runtime" "$tag" "$tmp"
   corpus_cases "$tag"
 
   echo "ok: $runtime"

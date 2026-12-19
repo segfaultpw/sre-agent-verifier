@@ -18,6 +18,12 @@ the findings reported once (see "Scan mode (runner version 4)" below). Runs and 
 unchanged by that: a version 4 runner given a run or a session bootstrap does what a version 3
 runner did. A scan runs none of the repository's commands.
 
+A runner of version 5 can also serve a **lockfile run**: one container start, one clone of a
+repository at a pinned commit, one package manager command that the runner chooses itself to move named
+packages to named versions in a lockfile, and the lockfile and its manifest reported back (see "Lockfile
+mode (runner version 5)" below). Runs, sessions and scans are unchanged by that: a version 5 runner given
+one of their bootstraps does what a version 4 runner did.
+
 The platform starts the task, mints the token and URLs, serves the two URLs and judges
 what a result may contain. This file is the other half: what the runner reads, what it
 does and what it sends back.
@@ -45,11 +51,12 @@ of the result URL below.
 
 ## The bootstrap response
 
-The runner fetches the bootstrap with the query parameter `runner=4` (its version) added to
+The runner fetches the bootstrap with the query parameter `runner=5` (its version) added to
 the URL, every time. A version 2 platform ignores the parameter. A platform that can serve
-sessions gives a session only to a request that carries `runner=3` or more, and one that can
-serve scans gives a scan only to a request that carries `runner=4` or more, so a runner that
-does not know what a session or a scan is is never given one.
+sessions gives a session only to a request that carries `runner=3` or more, one that can
+serve scans gives a scan only to a request that carries `runner=4` or more, and one that can serve
+lockfile runs gives a lockfile run only to a request that carries `runner=5` or more, so a runner
+that does not know what a session, a scan or a lockfile run is is never given one.
 
 ```json
 {
@@ -250,10 +257,14 @@ outside its home, `/tmp`, `/var/tmp`, `/dev/shm` and `/dev/mqueue`. Go's `GOPATH
   "steps": [
     {"name": "tests", "status": "pass", "duration_ms": 1234, "excerpt": "...", "exit_code": 0, "index": 1}
   ],
-  "runner": {"runtime": "elixir", "version": 3},
+  "runner": {"runtime": "elixir", "version": 5},
   "runner_error": "only when the run could not start"
 }
 ```
+
+`runner.version` is the runner's own version, whatever the mode: a run, a session job, a ready report, a
+scan and a lockfile result all carry the version of the runner that wrote them (5 in this release; it was
+3 when sessions were introduced and 4 when scans were).
 
 Status is one of `pass`, `fail`, `error`, `timeout`, `limit`, `skipped`. A step of the
 profile carries its `index` in the run's command list, and **never the command's text**:
@@ -293,10 +304,10 @@ and stored only as hashes on the platform:
 
 * Before the bootstrap is claimed the runner authenticates to the proxy as `<kind>:<id>` (read from
   its own bootstrap URL) with the URL's `<signature>` segment as the secret. The path says the kind:
-  `.../verifier/<id>/<signature>/bootstrap` is a `run`, and the same with `sessions/` or `scans/` in front
-  of the id is a `session` or a `scan` (`run:<id>`, `session:<id>`, `scan:<id>`). A URL that has none of
-  those shapes ends the runner with exit `1` before anything is sent. That credential reaches the platform
-  host and nothing else.
+  `.../verifier/<id>/<signature>/bootstrap` is a `run`, and the same with `sessions/`, `scans/` or
+  `lockfiles/` in front of the id is a `session`, a `scan` or a `lockfile` (`run:<id>`, `session:<id>`,
+  `scan:<id>`, `lockfile:<id>`). A URL that has none of those shapes ends the runner with exit `1` before
+  anything is sent. That credential reaches the platform host and nothing else.
 * The bootstrap's `proxy` object holds `user`, `runner` and `setup`. The runner's own
   requests (the clone, every request to the platform) use `user` and `runner`, through
   `curl --config` and git's environment configuration, never on a command line and never in
@@ -319,7 +330,7 @@ and stored only as hashes on the platform:
   reach the network. A session bootstrap that carries `proxy` and no `setup_done_url` is
   refused (reported on `ready_url` as a `runner_error`) before anything is cloned.
 * The proxy secret on the wire is HTTP Basic `Proxy-Authorization`, whose decoded value is
-  `<kind>:<id>:<secret>` with `<kind>` `run`, `session` or `scan`; the proxy splits at the last
+  `<kind>:<id>:<secret>` with `<kind>` `run`, `session`, `scan` or `lockfile`; the proxy splits at the last
   colon into the user `<kind>:<id>` and the secret. A secret therefore never contains a colon:
   every secret the platform mints (`runner`, `setup`, `checks`, and the bootstrap URL's
   signature) is URL-safe base64 without padding, the characters `A-Z a-z 0-9 - _`.
@@ -445,8 +456,8 @@ exits `0`.
      that would be empty is not run and is reported `skipped`. Each path reaches the command as one
      single-quoted word, whatever characters it holds (spaces, `$(...)`, `;`, `*`, quotes). The step is reported under the snapshot's `name` for that `index`,
      with the `index`; `analysis` steps expand `{rules_dir}` as in a run;
-   * `PUT`s the result to `result_url`: the result schema with `runner.version` `3`, steps
-     by `index`, no baseline, no URL and no secret. A result answered `410` ends the runner with
+   * `PUT`s the result to `result_url`: the result schema with the runner's own `runner.version`
+     (see "The result"), steps by `index`, no baseline, no URL and no secret. A result answered `410` ends the runner with
      exit `0`; any other refusal with exit `1`.
 5. **The end.** The session ends, with the runner exiting `0`, when the platform says `410`, at
    `end_at`, after `idle_seconds` without a job, after a job in which a command was cut off by
@@ -600,7 +611,7 @@ The result:
   ],
   "files_scanned": 412,
   "truncated": false,
-  "runner": {"runtime": "python", "version": 4},
+  "runner": {"runtime": "python", "version": 5},
   "runner_error": "only when the scan did not happen"
 }
 ```
@@ -627,7 +638,164 @@ The result:
 * `runner_error` is present exactly when the scan did not happen or its result cannot be trusted,
   and then `findings` is `[]`, `files_scanned` is `0` and `truncated` is `false`. **A report with a
   `runner_error` is never "nothing found."**
-* The report holds no URL or token. `runner.version` is `4`.
+* The report holds no URL or token. `runner.version` is the runner's own (see "The result"); scan mode
+  has been in the runner since version 4.
+
+## Lockfile mode (runner version 5)
+
+A lockfile run moves named packages to named versions in one lockfile of one repository, and reports the
+lockfile and the manifest next to it. It exists for a repository whose fixes run on the platform's own
+runner, where nobody's fix agent is there to run a package manager: the platform asks, the runner runs the
+tool, and the platform commits what comes back. The platform starts the same image on the hosted verifier
+as it starts a run.
+
+**The bootstrap names no command, and the runner never takes one from it.** It carries an ecosystem, a
+lockfile, its manifest and a list of `{name, version}`. What runs is a command the runner chooses
+itself from a table keyed by the lockfile's file name (below), with the names and versions handed to it as
+separate arguments of an argument vector: never through a shell string, `eval`, `sh -c` or an unquoted
+expansion. The names and versions come from a customer's lockfile through the platform, so every one is
+checked against a strict pattern for its ecosystem **before anything is cloned or run**, and one that does
+not match refuses the whole bootstrap (nothing is cleaned, nothing is skipped).
+
+```json
+{
+  "mode": "lockfile",
+  "repo_url": "https://github.com/<owner>/<repo>.git",
+  "repo_token": "a read-only GitHub installation token for this one repository",
+  "base_sha": "the commit to check out, 40 or 64 lower-case hexadecimal characters",
+  "result_url": "a one-time PUT that takes the result, gzip-compressed",
+  "setup_done_url": "a one-time PUT the runner makes once the clone has ended",
+  "wall_clock_seconds": 600,
+  "max_output_bytes": 1000000,
+  "lockfile": {
+    "ecosystem": "npm",
+    "lockfile_path": "web/package-lock.json",
+    "manifest_path": "web/package.json",
+    "updates": [{"name": "left-pad", "version": "1.3.0"}]
+  },
+  "proxy": {"user": "lockfile:<id>", "runner": "<secret>", "setup": "<secret>"}
+}
+```
+
+* `mode` is `"lockfile"`. `base_sha`, `result_url` and `setup_done_url` are required, as for a scan.
+  `wall_clock_seconds` is optional (600 by default, a value outside 60 to 3600 is moved to the nearer end) and `max_output_bytes` is
+  optional (1,000,000 by default): the one clock and the one output cap of the tool.
+* `lockfile.ecosystem` is `npm`, `Go`, `Hex` or `Packagist` (compared without regard to case).
+  `lockfile_path` is relative to the repository, at most 300 characters of `A-Z a-z 0-9 . _ @ + ~ / -`,
+  never absolute, never starting with `-`, never with a `..`, `.` or `.git` part, a `//` or a trailing `/`.
+  `manifest_path` must be the manifest of that lockfile **in the same directory**. At most 50 `updates`, at
+  least 1, no package twice.
+* `proxy` holds all three of `user`, `runner` and `setup` on the hosted verifier, and a bootstrap without
+  them is refused before anything is fetched. In a lockfile run the platform's answer to `setup_done_url`
+  revokes **the clone token only**: the tool runs with the `setup` credential, so the platform keeps `setup`
+  live until it has stored the result (or the run ends), and an answer's `checks` secret is never used.
+
+What the runner does, in this order:
+
+1. The same start as a run (root, the unprivileged `sandbox` user, `runner=5` on the bootstrap request), and
+   the checks above on the bootstrap, on the paths and on every name and version. A refusal is a result
+   with status `failed` and a `runner_error` that says what was refused, and the runner exits `0`.
+2. Clones `base_sha` as a run does, hands the tree to the unprivileged user, and `PUT`s `{}` to
+   `setup_done_url`. A platform that does not take the message gets a `runner_error` and **no command is
+   run**: the token may still be live.
+3. Checks that the lockfile, the manifest and the directory are plain files and directories inside the tree
+   (no link on the way), and reads the two files as the unprivileged user (a file over 16,000,000 bytes is
+   refused). Those copies are what "changed" is judged against afterwards.
+4. Runs the command (the table), as every command runs: the unprivileged user, its own session, a rebuilt
+   environment, in the lockfile's directory, under the run's clock, and ended with everything it started. It
+   has the network of the `setup` phase (the task definition's proxy, or on the hosted verifier the `setup`
+   credential, which reaches GitHub and that runtime's registries and never the platform). No other command of
+   the repository runs, and a `steps` or `files` the bootstrap carries is ignored.
+5. Judges the result: a nonzero exit, the clock, the output cap, the kernel's out-of-memory kill and exit
+   `127` ("not installed in this image") are each a `failed` result that says so.
+6. Checks the tree: git's index is rebuilt from `base_sha` (so no flag the tool set can hide a change) and
+   `git status` must list nothing but the lockfile and the manifest. A tracked file that differs is a
+   failure; so is an untracked file that is not ignored by the repository, **unless** it sits in a
+   directory the tool is known to fill: `node_modules/`, `.pnpm-store/`, `.yarn/cache/`,
+   `.yarn/unplugged/`, `.yarn/install-state.gz` and `.yarn/build-state.yml` (at any depth) for npm, Yarn
+   and pnpm, and `deps/` and `_build/` beside the lockfile for Mix. Files the repository's own ignore rules
+   cover are not listed by git and so are not looked at.
+7. Reads the lockfile and the manifest again as the unprivileged user (a link, or anything that is not a
+   plain file inside the tree, is refused, and root never opens a path the repository named), and checks
+   that **the lockfile names every requested package at the requested version**, whatever the tool said. One
+   that does not is a failure whose excerpt says which (for Mix it adds that the version constraint in
+   `mix.exs` may not allow it).
+8. Reports once and exits `0`; a refused upload exits `1`.
+
+The command table, keyed by the lockfile's file name. `<dir>` is the lockfile's directory (when it is not the
+root of the repository the command is started as `env --chdir=<dir> ...`), `<specs>` is `name@version` for
+each update, and `--` ends the options wherever the tool has it:
+
+| Lockfile | Ecosystem | Command (argument vector) |
+| --- | --- | --- |
+| `package-lock.json` | `npm` | `npm install --package-lock-only --ignore-scripts --no-audit --no-fund -- <specs>`, then, for the packages the manifest does not name itself, `npm uninstall --package-lock-only --ignore-scripts --no-audit --no-fund -- <names>` |
+| `yarn.lock` (Yarn 1) | `npm` | `yarn upgrade --ignore-scripts --ignore-engines --non-interactive --no-progress -- <specs>` |
+| `yarn.lock` (Berry) | `npm` | `yarn up --recursive --mode=update-lockfile -- <specs>` |
+| `pnpm-lock.yaml` | `npm` | `pnpm update --lockfile-only --ignore-scripts -- <specs>` |
+| `go.sum` | `Go` | `go get -- <name>@v<version>...`, then `go mod tidy` |
+| `mix.lock` | `Hex` | `mix deps.update -- <names>` (the version comes from the manifest's constraint) |
+| `composer.lock` | `Packagist` | `composer update --no-scripts --no-plugins --no-install --no-interaction --no-progress --ignore-platform-reqs --with-dependencies --with <name>:<version>... -- <names>` |
+
+The Yarn flavour is read from the lockfile as cloned (`__metadata:` is Berry, `# yarn lockfile v1` is Yarn 1;
+anything else is refused). `npm install` makes a package the manifest does not name a direct dependency of
+the project, so those packages are uninstalled again in the second command: the lockfile keeps the version it
+was moved to and the manifest is back as it was. A package no dependent can use at the requested version is
+gone from the lockfile after it, and the check in step 7 reports it. For a package the manifest does name,
+the manifest's range follows (npm and Yarn 1 write it). Yarn 1 has no lockfile-only mode and installs into
+`node_modules/`, which step 6 allows. When a second command exists (npm, Go) it runs only when the first
+passed.
+
+**Patterns.** Checked in the runner, with bash's regular expressions in the C locale, before the clone. No
+pattern admits a leading dash, a colon, a space, a quote, a `$`, a backtick, a backslash, a `..` segment, a
+URL or a path where a name goes, and a value with a control character is refused whatever the ecosystem:
+
+| | Name | Version |
+| --- | --- | --- |
+| npm, Yarn, pnpm | `^(@[A-Za-z0-9][A-Za-z0-9._~-]*/)?[A-Za-z0-9][A-Za-z0-9._~-]*$`, at most 214 characters | `^[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?([+][0-9A-Za-z][0-9A-Za-z.-]*)?$`, at most 64 |
+| Go | `^[A-Za-z0-9][A-Za-z0-9-]*([.][A-Za-z0-9-]+)+(/[A-Za-z0-9][A-Za-z0-9._~-]*)*$` (a dotted first element, as a module path has), at most 214 | `^[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?([+]incompatible)?$` (a single leading `v` is accepted and dropped; the command gets `v<version>`), at most 64 |
+| Mix | `^[a-z][a-z0-9_]*$` | as npm |
+| Composer | `^[a-z0-9]([a-z0-9._-]*[a-z0-9])?/[a-z0-9]([a-z0-9._-]*[a-z0-9])?$` | as npm |
+
+**Scripts are off, by flag and by environment.** Beside the flags above, every tool is given, after the image's
+own `step.env` lines (so they win), `npm_config_ignore_scripts=true` for npm, Yarn and pnpm,
+`YARN_ENABLE_SCRIPTS=false`, `YARN_IGNORE_PATH=1` (Yarn Berry's `yarnPath` in the repository is not run) and
+`YARN_ENABLE_IMMUTABLE_INSTALLS=false` for Yarn, `npm_config_frozen_lockfile=false` for pnpm,
+`GOTOOLCHAIN=local` (a `go.mod` that needs a newer Go fails instead of downloading one), `GOWORK=off` and
+`GOFLAGS=-buildvcs=false -mod=mod` for Go, and `COMPOSER_NO_PLUGINS=1`, `COMPOSER_NO_INTERACTION=1` and
+`COMPOSER_NO_AUDIT=1` for Composer. An environment variable outranks a project's own `.npmrc` or
+`.yarnrc.yml`. Mix and Composer read the repository's `mix.exs` and `composer.json`, which is the
+repository's own code run as the unprivileged user, as any command of a run is, which is why the tool never
+has more than the `setup` credential and the unprivileged user.
+
+The result, `PUT` once to `result_url` as `Content-Type: application/json` with `Content-Encoding: gzip`
+(compact JSON, compressed; a repeated upload follows the one-time rules of "Session mode"):
+
+```json
+{
+  "schema": 1,
+  "status": "ok",
+  "files": [{"path": "web/package-lock.json", "content_base64": "..."}],
+  "excerpt": "the tail of the tool's output",
+  "runner": {"runtime": "node", "version": 5},
+  "runner_error": "only when the runner could not do it"
+}
+```
+
+* `status` is `ok` (the lockfile names every requested package at its version and at least one of the two
+  files changed), `unchanged` (it already did and neither file changed: `files` is empty) or `failed`.
+* `files` holds **only a file that changed**, at most the lockfile and the manifest, each at its given path,
+  each at most 16,000,000 bytes, base64 without line breaks. It is empty unless `status` is `ok`.
+* `excerpt` is the tail of the tool's output (at most 3,500 characters, control characters removed, with any
+  credential the run holds replaced by `[credential]`), or for a refusal the sentence that says why.
+* `runner_error` is present exactly when the runner could not do it or what the tool left cannot be
+  trusted: a refused bootstrap, a clone that failed, a platform that did not take the end-of-clone message, a
+  runner that is not root. A tool that ran and failed (a nonzero exit, a version the lockfile does not name,
+  another file changed, a file over the bound, the clock, the output cap, a missing tool) is a `failed` with
+  an `excerpt` and no `runner_error`. **A failed result is never "nothing to change."**
+* The compressed body is at most 20,000,000 bytes. A result that would be larger is sent as a `failed` with no
+  files and an excerpt that says so. The platform's endpoint takes that much, and the body of two files of
+  16,000,000 bytes inflates to about 43 MB.
+* The result holds no token and no URL. `runner.version` is the runner's own.
 
 ## Running it in your own account
 
@@ -772,7 +940,13 @@ afterwards, no URL or secret on any command line, the clone-over message stored 
 result) and shows that a rule pack semgrep refuses is a `runner_error`; `tests/test_scan.py`
 drives the same runner code against a stand-in for semgrep, without Docker, for everything the
 runner decides (the bootstrap checks, the order, what semgrep is and is not given, the caps and the
-selection of findings, the failure reports, the hosted proxy credential).
+selection of findings, the failure reports, the hosted proxy credential). For lockfile mode it refuses
+hostile package names and versions and runs a lockfile run that finds the package manager missing, in every
+image, as root with the real uid separation; `tests/test_lockfile.py` drives the runner against a stand-in
+for each package manager (the exact argument vector of every row of the table, the pattern of every name and
+version, what the tool is and is not given, the tree check, the version check, the bounds, the result), and
+`tests/test_lockfile_real_tools.py` runs the real npm, Yarn 1, pnpm and Go against a local registry or module
+proxy when the host has them. Mix, Composer and Yarn Berry are tested with the stand-in only.
 
 ### Bumping semgrep, or the Python it runs on
 

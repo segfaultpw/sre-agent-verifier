@@ -27,10 +27,11 @@ As a scenario, for session mode: `fake_platform.py --scenario FILE --port PORT -
                      "from": "start" | "ready" | "setup_done", "until": "never" | "ready" |
                      "setup_done"}; `POST /authorize` answers whether a credential is live now
 
-Every request is recorded (method, path, query, time) in `events` and, with a log file, as a
-JSON line. Bodies of `PUT`s are stored in the results directory: ready.json, setup_done.json,
+Every request is recorded (method, path, query, the size, the content encoding and type, time) in `events` and, with a log file, as a
+JSON line. A `PUT` with `Content-Encoding: gzip` is stored inflated. Bodies of `PUT`s are stored in the results directory: ready.json, setup_done.json,
 result.json and result-<seq>.json.
 """
+import gzip
 import http.server
 import json
 import os
@@ -170,6 +171,8 @@ class Platform:
                     path=parts.path,
                     query=parts.query,
                     bytes=len(body),
+                    encoding=self.headers.get("content-encoding"),
+                    content_type=self.headers.get("content-type"),
                 )
                 return parts
 
@@ -219,6 +222,9 @@ class Platform:
             def do_PUT(self):
                 body = self._body()
                 parts = self._note(body)
+                if (self.headers.get("content-encoding") or "").lower() == "gzip":
+                    # What a platform that takes `Content-Encoding: gzip` stores: the inflated body.
+                    body = gzip.decompress(body)
                 path = parts.path
                 match = re.search(r"/jobs/(\d+)/result$", path)
                 if platform.legacy and path == "/result":
