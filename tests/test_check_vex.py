@@ -10,10 +10,27 @@ from support import IMAGES, RUNTIMES, VERIFIER, TempDirCase, requires_tools, run
 
 CHECK_VEX = VERIFIER / "check-vex.sh"
 VEX = IMAGES / "python" / "pip-pkg-resources.openvex.json"
+NODE_VEX = IMAGES / "node" / "npm-bundled-tar.openvex.json"
+
+# The one exception of the node image, written out here on its own so that widening the list in check-vex.sh
+# and in the document together still fails this file: npm's bundled node-tar, these 21 ids, until 2027-01-18.
+NODE_CVES = [
+    "CVE-2026-140118", "CVE-2026-140119", "CVE-2026-140229", "CVE-2026-140230", "CVE-2026-140231", "CVE-2026-140234",
+    "CVE-2026-140235", "CVE-2026-140236", "CVE-2026-140238", "CVE-2026-140239", "CVE-2026-140240", "CVE-2026-140241",
+    "CVE-2026-140244", "CVE-2026-140245", "CVE-2026-140246", "CVE-2026-140247", "CVE-2026-140248", "CVE-2026-140249",
+    "CVE-2026-140250", "CVE-2026-140251", "CVE-2026-140252",
+]
+NODE_PURL = "pkg:npm/tar@7.5.24"
+NODE_UNTIL = "2027-01-18"
+RUNTIMES_WITH_AN_EXCEPTION = ("python", "node")
 
 
 def real_vex():
     return json.loads(VEX.read_text())
+
+
+def real_node_vex():
+    return json.loads(NODE_VEX.read_text())
 
 
 def widen(vex, fn):
@@ -22,24 +39,29 @@ def widen(vex, fn):
     return vex
 
 
-@requires_tools("bash", "jq")
-class CheckVexTest(TempDirCase):
-    def check(self, runtime, images=None):
+class VexHelpers(TempDirCase):
+    def check(self, runtime, images=None, today=None):
         args = ["bash", CHECK_VEX, runtime] + ([images] if images else [])
-        return run(args)
+        return run(args, env={"CHECK_VEX_TODAY": today} if today else None)
 
     def images_with(self, runtime, doc, name="images"):
         images = self.dir / name
-        (images / runtime).mkdir(parents=True)
+        (images / runtime).mkdir(parents=True, exist_ok=True)
         text = doc if isinstance(doc, str) else json.dumps(doc)
         (images / runtime / "x.openvex.json").write_text(text)
         return images
 
-    def test_accepts_the_committed_document_and_every_runtime_that_has_none(self):
+
+@requires_tools("bash", "jq")
+class CheckVexTest(VexHelpers):
+    def test_accepts_the_committed_documents_and_every_runtime_that_has_none(self):
         self.assertEqual(self.check("python")[1], 0)
+        self.assertEqual(self.check("node", today="2026-12-19")[1], 0)
         for runtime in RUNTIMES:
             with self.subTest(runtime=runtime):
-                self.assertEqual(self.check(runtime)[1], 0)
+                if runtime not in RUNTIMES_WITH_AN_EXCEPTION:
+                    self.assertEqual(self.check(runtime)[1], 0)
+                self.assertTrue(list((IMAGES / runtime).glob("*.openvex.json")) == [] or runtime in RUNTIMES_WITH_AN_EXCEPTION)
 
     def test_accepts_a_copy_of_the_committed_document(self):
         self.assertEqual(self.check("python", self.images_with("python", real_vex()))[1], 0)
@@ -103,16 +125,107 @@ class CheckVexTest(TempDirCase):
                 self.assertIn("CVE-2025-47273 on pkg:pypi/setuptools@70.3.0", output)
 
     def test_refuses_any_document_in_the_directory_of_a_runtime_that_is_allowed_none(self):
-        images = self.images_with("node", real_vex())
-        output, status = self.check("node", images)
+        images = self.images_with("go", real_vex())
+        output, status = self.check("go", images)
         self.assertEqual(status, 1)
-        self.assertIn("no scanner exception is allowed for the node image", output)
+        self.assertIn("no scanner exception is allowed for the go image", output)
 
         # the same document is fine in the python image's own directory, and the script looks
         # only at the directory of the runtime it is asked about
         (images / "python").mkdir()
         (images / "python" / "x.openvex.json").write_text(json.dumps(real_vex()))
         self.assertEqual(self.check("python", images)[1], 0)
+
+    def test_the_python_document_is_not_the_node_exception_and_the_other_way_round(self):
+        self.assertEqual(self.check("node", self.images_with("node", real_vex()), today="2026-12-19")[1], 1)
+        self.assertEqual(self.check("python", self.images_with("python", real_node_vex(), name="other"))[1], 1)
+
+
+@requires_tools("bash", "jq")
+class NodeTarExceptionTest(VexHelpers):
+    """The one exception the node image has: npm's bundled node-tar, exactly these CVE ids, until a date."""
+
+    def node_check(self, doc, name="images", today="2026-12-19"):
+        return self.check("node", self.images_with("node", doc, name=name), today=today)
+
+    def test_the_committed_document_is_exactly_the_21_ids_on_the_one_component_with_its_reasons_written_out(self):
+        vex = real_node_vex()
+        self.assertEqual(sorted(st["vulnerability"]["name"] for st in vex["statements"]), NODE_CVES)
+        self.assertEqual(len(vex["statements"]), 21)
+        for st in vex["statements"]:
+            self.assertEqual(st["products"], [{"@id": NODE_PURL}])
+            self.assertEqual((st["status"], st["justification"]), ("not_affected", "inline_mitigations_already_exist"))
+            text = " ".join(st["impact_statement"].split())
+            for needle in ("fixed only in node-tar 8", "no npm release bundles or accepts node-tar 8", "unprivileged sandbox user", NODE_UNTIL, "30 days after 2026-12-19"):
+                self.assertIn(needle, text)
+        self.assertEqual(sorted(p.name for p in (IMAGES / "node").glob("*.openvex.json")), ["npm-bundled-tar.openvex.json"], "one document")
+
+    def test_accepts_a_copy_and_the_last_day_and_refuses_the_next(self):
+        self.assertEqual(self.node_check(real_node_vex())[1], 0)
+        self.assertEqual(self.node_check(real_node_vex(), today=NODE_UNTIL)[1], 0)
+        output, status = self.node_check(real_node_vex(), today="2027-01-19")
+        self.assertEqual(status, 1)
+        self.assertIn("ended on %s" % NODE_UNTIL, output)
+        self.assertEqual(self.node_check(real_node_vex(), today="2028-01-01")[1], 1)
+        self.assertEqual(self.node_check(real_node_vex(), today="2026-12-19")[1], 0)
+
+    def test_refuses_every_way_of_widening_the_exception(self):
+        def without_one():
+            vex = real_node_vex()
+            vex["statements"].pop()
+            return vex
+
+        def one_more():
+            vex = real_node_vex()
+            extra = copy.deepcopy(vex["statements"][0])
+            extra["vulnerability"]["name"] = "CVE-2026-1"
+            vex["statements"].append(extra)
+            return vex
+
+        def twice():
+            vex = real_node_vex()
+            vex["statements"][1] = copy.deepcopy(vex["statements"][0])
+            return vex
+
+        def swapped():
+            vex = real_node_vex()
+            vex["statements"][3]["vulnerability"]["name"] = "CVE-2026-1"
+            return vex
+
+        def on_one_statement(fn):
+            vex = real_node_vex()
+            fn(vex["statements"][5])
+            return vex
+
+        def a_second_product(st):
+            st["products"].append({"@id": "pkg:npm/undici@6.29.1"})
+
+        widened = {
+            "one id fewer": without_one(),
+            "one id more": one_more(),
+            "the first id twice": twice(),
+            "an id swapped": swapped(),
+            "another version": on_one_statement(lambda st: st.__setitem__("products", [{"@id": "pkg:npm/tar@7.5.25"}])),
+            "another package": on_one_statement(lambda st: st.__setitem__("products", [{"@id": "pkg:npm/undici@7.5.24"}])),
+            "no version": on_one_statement(lambda st: st.__setitem__("products", [{"@id": "pkg:npm/tar"}])),
+            "a second product": on_one_statement(a_second_product),
+            "subcomponents": on_one_statement(lambda st: st["products"][0].__setitem__("subcomponents", [{"@id": "pkg:npm/x@1"}])),
+            "another status": on_one_statement(lambda st: st.__setitem__("status", "fixed")),
+            "the python justification": on_one_statement(lambda st: st.__setitem__("justification", "vulnerable_code_not_present")),
+            "another justification": on_one_statement(lambda st: st.__setitem__("justification", "component_not_present")),
+            "an alias": on_one_statement(lambda st: st["vulnerability"].__setitem__("aliases", ["GHSA-x"])),
+            "an extra field": on_one_statement(lambda st: st.__setitem__("scope", "*")),
+            "no reason": on_one_statement(lambda st: st.__setitem__("impact_statement", "")),
+            "no statement": dict(real_node_vex(), statements=[]),
+            "an extra document field": dict(real_node_vex(), products=[]),
+            "text that is not JSON": "{not json",
+        }
+        for label, doc in widened.items():
+            with self.subTest(label=label):
+                output, status = self.node_check(doc, name=label.replace(" ", "-"))
+                self.assertEqual(status, 1, "%s was accepted" % label)
+                self.assertIn("not the one exception the node image is allowed", output)
+                self.assertIn("on %s" % NODE_PURL, output)
 
     def test_needs_a_runtime(self):
         output, status = run(["bash", CHECK_VEX])

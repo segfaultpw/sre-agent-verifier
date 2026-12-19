@@ -18,7 +18,12 @@
 #     python-standalone.lock (verified before anything is unpacked, and its listing checked),
 #     every Python package by the hashes in semgrep.lock (pip --require-hashes --only-binary
 #     :all: --no-deps, so nothing is resolved here and no build step runs). The set that ended
-#     up installed is then compared with the lock (check-installed.py).
+#     up installed is then compared with the lock (check-installed.py), and `pip check` must
+#     report nothing but the one documented override below.
+#   * One documented override: semgrep requires mcp==1.29.0 (CVE-2026-115563, fixed in 1.30.0), so
+#     the lock carries mcp 1.30.0 and `pip check` is allowed to report exactly that mismatch and
+#     no other. The reason and the condition for removing it are in semgrep.lock and in the
+#     contract ("The one semgrep override: mcp").
 #   * pip is removed afterwards, with the standard library's test suite and the interpreter's
 #     headers: the image keeps no package installer and nothing it would be scanned for.
 #   * Everything is owned by root and closed to group and other. /usr/local/bin/semgrep is a
@@ -130,7 +135,24 @@ have=$("$py" -I -c 'import platform; print(platform.python_version())')
 "$py" -I -m pip --isolated --disable-pip-version-check --no-input --no-cache-dir install \
   --require-hashes --only-binary :all: --no-deps --no-warn-script-location --root-user-action ignore \
   -r "$here/semgrep.lock"
-"$py" -I -m pip --isolated --disable-pip-version-check check
+# `pip check` must find nothing wrong, except the one documented override: semgrep requires the mcp
+# release below, which carries a fixed vulnerability, and the lock carries the fixed one instead (see
+# 'The one semgrep override: mcp' in verifier/contract.md, and the lock's own comment, for the reason
+# and for when to remove it). That exact line, for exactly this semgrep, and nothing else.
+mcp_required=1.29.0
+mcp_locked=1.30.0
+grep -qxF "mcp==$mcp_locked \\" "$here/semgrep.lock" ||
+  fail "semgrep.lock does not pin mcp==$mcp_locked, the documented override of semgrep's mcp==$mcp_required"
+expected_mismatch="semgrep $semgrep has requirement mcp==$mcp_required, but you have mcp $mcp_locked."
+check_status=0
+check_output=$("$py" -I -m pip --isolated --disable-pip-version-check check 2>&1) || check_status=$?
+if [ "$check_status" -ne 0 ] || [ -n "$check_output" ]; then
+  if [ "$check_output" != "$expected_mismatch" ]; then
+    printf '%s\n' "$check_output" >&2
+    fail "pip check reports something other than the one documented override ($expected_mismatch)"
+  fi
+  echo "pip check: the documented override only ($expected_mismatch)"
+fi
 
 site=$("$py" -I -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
 "$py" -I "$here/check-installed.py" "$here/semgrep.lock" "$site" --ignore pip ||

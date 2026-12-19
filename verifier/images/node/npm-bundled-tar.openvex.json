@@ -1,0 +1,282 @@
+{
+  "@context": "https://openvex.dev/ns/v0.2.0",
+  "@id": "https://github.com/segfaultpw/sre-agent-verifier/blob/main/verifier/images/node/npm-bundled-tar.openvex.json",
+  "author": "sre-agent verifier images",
+  "timestamp": "2026-12-19T00:00:00Z",
+  "version": 1,
+  "statements": [
+    {
+      "vulnerability": {
+        "name": "CVE-2026-140118"
+      },
+      "products": [
+        {
+          "@id": "pkg:npm/tar@7.5.24"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "The image's npm (the Node base image's own) bundles node-tar 7.5.24 under /usr/local/lib/node_modules/npm/node_modules/tar, the release fix-npm-bundled.sh raises it to. Every advisory listed here is fixed only in node-tar 8, and no npm release bundles or accepts node-tar 8 (the newest npm, 12.2.3, depends on tar ^7.5.22), so there is no release to move to; the vulnerable code is present. What bounds it: node-tar only unpacks package tarballs that npm itself fetches from the registry, npm runs only as the unprivileged sandbox user, inside a task of its own that is discarded when the run ends, with the repository's own tree and the proxy credential for its registries and nothing else (no platform credential, no clone token, no cloud role), and an archive that escapes its directory can reach only what that user can already write. This exception is for these CVE ids on this one component and expires on 2027-01-18 (30 days after 2026-12-19): verifier/check-vex.sh refuses the document after that date, so the next change either finds a fixed npm or renews this reasoning on purpose."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-140119"
+      },
+      "products": [
+        {
+          "@id": "pkg:npm/tar@7.5.24"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "The image's npm (the Node base image's own) bundles node-tar 7.5.24 under /usr/local/lib/node_modules/npm/node_modules/tar, the release fix-npm-bundled.sh raises it to. Every advisory listed here is fixed only in node-tar 8, and no npm release bundles or accepts node-tar 8 (the newest npm, 12.2.3, depends on tar ^7.5.22), so there is no release to move to; the vulnerable code is present. What bounds it: node-tar only unpacks package tarballs that npm itself fetches from the registry, npm runs only as the unprivileged sandbox user, inside a task of its own that is discarded when the run ends, with the repository's own tree and the proxy credential for its registries and nothing else (no platform credential, no clone token, no cloud role), and an archive that escapes its directory can reach only what that user can already write. This exception is for these CVE ids on this one component and expires on 2027-01-18 (30 days after 2026-12-19): verifier/check-vex.sh refuses the document after that date, so the next change either finds a fixed npm or renews this reasoning on purpose."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-140229"
+      },
+      "products": [
+        {
+          "@id": "pkg:npm/tar@7.5.24"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "The image's npm (the Node base image's own) bundles node-tar 7.5.24 under /usr/local/lib/node_modules/npm/node_modules/tar, the release fix-npm-bundled.sh raises it to. Every advisory listed here is fixed only in node-tar 8, and no npm release bundles or accepts node-tar 8 (the newest npm, 12.2.3, depends on tar ^7.5.22), so there is no release to move to; the vulnerable code is present. What bounds it: node-tar only unpacks package tarballs that npm itself fetches from the registry, npm runs only as the unprivileged sandbox user, inside a task of its own that is discarded when the run ends, with the repository's own tree and the proxy credential for its registries and nothing else (no platform credential, no clone token, no cloud role), and an archive that escapes its directory can reach only what that user can already write. This exception is for these CVE ids on this one component and expires on 2027-01-18 (30 days after 2026-12-19): verifier/check-vex.sh refuses the document after that date, so the next change either finds a fixed npm or renews this reasoning on purpose."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-140230"
+      },
+      "products": [
+        {
+          "@id": "pkg:npm/tar@7.5.24"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "The image's npm (the Node base image's own) bundles node-tar 7.5.24 under /usr/local/lib/node_modules/npm/node_modules/tar, the release fix-npm-bundled.sh raises it to. Every advisory listed here is fixed only in node-tar 8, and no npm release bundles or accepts node-tar 8 (the newest npm, 12.2.3, depends on tar ^7.5.22), so there is no release to move to; the vulnerable code is present. What bounds it: node-tar only unpacks package tarballs that npm itself fetches from the registry, npm runs only as the unprivileged sandbox user, inside a task of its own that is discarded when the run ends, with the repository's own tree and the proxy credential for its registries and nothing else (no platform credential, no clone token, no cloud role), and an archive that escapes its directory can reach only what that user can already write. This exception is for these CVE ids on this one component and expires on 2027-01-18 (30 days after 2026-12-19): verifier/check-vex.sh refuses the document after that date, so the next change either finds a fixed npm or renews this reasoning on purpose."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-140231"
+      },
+      "products": [
+        {
+          "@id": "pkg:npm/tar@7.5.24"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "The image's npm (the Node base image's own) bundles node-tar 7.5.24 under /usr/local/lib/node_modules/npm/node_modules/tar, the release fix-npm-bundled.sh raises it to. Every advisory listed here is fixed only in node-tar 8, and no npm release bundles or accepts node-tar 8 (the newest npm, 12.2.3, depends on tar ^7.5.22), so there is no release to move to; the vulnerable code is present. What bounds it: node-tar only unpacks package tarballs that npm itself fetches from the registry, npm runs only as the unprivileged sandbox user, inside a task of its own that is discarded when the run ends, with the repository's own tree and the proxy credential for its registries and nothing else (no platform credential, no clone token, no cloud role), and an archive that escapes its directory can reach only what that user can already write. This exception is for these CVE ids on this one component and expires on 2027-01-18 (30 days after 2026-12-19): verifier/check-vex.sh refuses the document after that date, so the next change either finds a fixed npm or renews this reasoning on purpose."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-140234"
+      },
+      "products": [
+        {
+          "@id": "pkg:npm/tar@7.5.24"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "The image's npm (the Node base image's own) bundles node-tar 7.5.24 under /usr/local/lib/node_modules/npm/node_modules/tar, the release fix-npm-bundled.sh raises it to. Every advisory listed here is fixed only in node-tar 8, and no npm release bundles or accepts node-tar 8 (the newest npm, 12.2.3, depends on tar ^7.5.22), so there is no release to move to; the vulnerable code is present. What bounds it: node-tar only unpacks package tarballs that npm itself fetches from the registry, npm runs only as the unprivileged sandbox user, inside a task of its own that is discarded when the run ends, with the repository's own tree and the proxy credential for its registries and nothing else (no platform credential, no clone token, no cloud role), and an archive that escapes its directory can reach only what that user can already write. This exception is for these CVE ids on this one component and expires on 2027-01-18 (30 days after 2026-12-19): verifier/check-vex.sh refuses the document after that date, so the next change either finds a fixed npm or renews this reasoning on purpose."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-140235"
+      },
+      "products": [
+        {
+          "@id": "pkg:npm/tar@7.5.24"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "The image's npm (the Node base image's own) bundles node-tar 7.5.24 under /usr/local/lib/node_modules/npm/node_modules/tar, the release fix-npm-bundled.sh raises it to. Every advisory listed here is fixed only in node-tar 8, and no npm release bundles or accepts node-tar 8 (the newest npm, 12.2.3, depends on tar ^7.5.22), so there is no release to move to; the vulnerable code is present. What bounds it: node-tar only unpacks package tarballs that npm itself fetches from the registry, npm runs only as the unprivileged sandbox user, inside a task of its own that is discarded when the run ends, with the repository's own tree and the proxy credential for its registries and nothing else (no platform credential, no clone token, no cloud role), and an archive that escapes its directory can reach only what that user can already write. This exception is for these CVE ids on this one component and expires on 2027-01-18 (30 days after 2026-12-19): verifier/check-vex.sh refuses the document after that date, so the next change either finds a fixed npm or renews this reasoning on purpose."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-140236"
+      },
+      "products": [
+        {
+          "@id": "pkg:npm/tar@7.5.24"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "The image's npm (the Node base image's own) bundles node-tar 7.5.24 under /usr/local/lib/node_modules/npm/node_modules/tar, the release fix-npm-bundled.sh raises it to. Every advisory listed here is fixed only in node-tar 8, and no npm release bundles or accepts node-tar 8 (the newest npm, 12.2.3, depends on tar ^7.5.22), so there is no release to move to; the vulnerable code is present. What bounds it: node-tar only unpacks package tarballs that npm itself fetches from the registry, npm runs only as the unprivileged sandbox user, inside a task of its own that is discarded when the run ends, with the repository's own tree and the proxy credential for its registries and nothing else (no platform credential, no clone token, no cloud role), and an archive that escapes its directory can reach only what that user can already write. This exception is for these CVE ids on this one component and expires on 2027-01-18 (30 days after 2026-12-19): verifier/check-vex.sh refuses the document after that date, so the next change either finds a fixed npm or renews this reasoning on purpose."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-140238"
+      },
+      "products": [
+        {
+          "@id": "pkg:npm/tar@7.5.24"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "The image's npm (the Node base image's own) bundles node-tar 7.5.24 under /usr/local/lib/node_modules/npm/node_modules/tar, the release fix-npm-bundled.sh raises it to. Every advisory listed here is fixed only in node-tar 8, and no npm release bundles or accepts node-tar 8 (the newest npm, 12.2.3, depends on tar ^7.5.22), so there is no release to move to; the vulnerable code is present. What bounds it: node-tar only unpacks package tarballs that npm itself fetches from the registry, npm runs only as the unprivileged sandbox user, inside a task of its own that is discarded when the run ends, with the repository's own tree and the proxy credential for its registries and nothing else (no platform credential, no clone token, no cloud role), and an archive that escapes its directory can reach only what that user can already write. This exception is for these CVE ids on this one component and expires on 2027-01-18 (30 days after 2026-12-19): verifier/check-vex.sh refuses the document after that date, so the next change either finds a fixed npm or renews this reasoning on purpose."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-140239"
+      },
+      "products": [
+        {
+          "@id": "pkg:npm/tar@7.5.24"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "The image's npm (the Node base image's own) bundles node-tar 7.5.24 under /usr/local/lib/node_modules/npm/node_modules/tar, the release fix-npm-bundled.sh raises it to. Every advisory listed here is fixed only in node-tar 8, and no npm release bundles or accepts node-tar 8 (the newest npm, 12.2.3, depends on tar ^7.5.22), so there is no release to move to; the vulnerable code is present. What bounds it: node-tar only unpacks package tarballs that npm itself fetches from the registry, npm runs only as the unprivileged sandbox user, inside a task of its own that is discarded when the run ends, with the repository's own tree and the proxy credential for its registries and nothing else (no platform credential, no clone token, no cloud role), and an archive that escapes its directory can reach only what that user can already write. This exception is for these CVE ids on this one component and expires on 2027-01-18 (30 days after 2026-12-19): verifier/check-vex.sh refuses the document after that date, so the next change either finds a fixed npm or renews this reasoning on purpose."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-140240"
+      },
+      "products": [
+        {
+          "@id": "pkg:npm/tar@7.5.24"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "The image's npm (the Node base image's own) bundles node-tar 7.5.24 under /usr/local/lib/node_modules/npm/node_modules/tar, the release fix-npm-bundled.sh raises it to. Every advisory listed here is fixed only in node-tar 8, and no npm release bundles or accepts node-tar 8 (the newest npm, 12.2.3, depends on tar ^7.5.22), so there is no release to move to; the vulnerable code is present. What bounds it: node-tar only unpacks package tarballs that npm itself fetches from the registry, npm runs only as the unprivileged sandbox user, inside a task of its own that is discarded when the run ends, with the repository's own tree and the proxy credential for its registries and nothing else (no platform credential, no clone token, no cloud role), and an archive that escapes its directory can reach only what that user can already write. This exception is for these CVE ids on this one component and expires on 2027-01-18 (30 days after 2026-12-19): verifier/check-vex.sh refuses the document after that date, so the next change either finds a fixed npm or renews this reasoning on purpose."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-140241"
+      },
+      "products": [
+        {
+          "@id": "pkg:npm/tar@7.5.24"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "The image's npm (the Node base image's own) bundles node-tar 7.5.24 under /usr/local/lib/node_modules/npm/node_modules/tar, the release fix-npm-bundled.sh raises it to. Every advisory listed here is fixed only in node-tar 8, and no npm release bundles or accepts node-tar 8 (the newest npm, 12.2.3, depends on tar ^7.5.22), so there is no release to move to; the vulnerable code is present. What bounds it: node-tar only unpacks package tarballs that npm itself fetches from the registry, npm runs only as the unprivileged sandbox user, inside a task of its own that is discarded when the run ends, with the repository's own tree and the proxy credential for its registries and nothing else (no platform credential, no clone token, no cloud role), and an archive that escapes its directory can reach only what that user can already write. This exception is for these CVE ids on this one component and expires on 2027-01-18 (30 days after 2026-12-19): verifier/check-vex.sh refuses the document after that date, so the next change either finds a fixed npm or renews this reasoning on purpose."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-140244"
+      },
+      "products": [
+        {
+          "@id": "pkg:npm/tar@7.5.24"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "The image's npm (the Node base image's own) bundles node-tar 7.5.24 under /usr/local/lib/node_modules/npm/node_modules/tar, the release fix-npm-bundled.sh raises it to. Every advisory listed here is fixed only in node-tar 8, and no npm release bundles or accepts node-tar 8 (the newest npm, 12.2.3, depends on tar ^7.5.22), so there is no release to move to; the vulnerable code is present. What bounds it: node-tar only unpacks package tarballs that npm itself fetches from the registry, npm runs only as the unprivileged sandbox user, inside a task of its own that is discarded when the run ends, with the repository's own tree and the proxy credential for its registries and nothing else (no platform credential, no clone token, no cloud role), and an archive that escapes its directory can reach only what that user can already write. This exception is for these CVE ids on this one component and expires on 2027-01-18 (30 days after 2026-12-19): verifier/check-vex.sh refuses the document after that date, so the next change either finds a fixed npm or renews this reasoning on purpose."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-140245"
+      },
+      "products": [
+        {
+          "@id": "pkg:npm/tar@7.5.24"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "The image's npm (the Node base image's own) bundles node-tar 7.5.24 under /usr/local/lib/node_modules/npm/node_modules/tar, the release fix-npm-bundled.sh raises it to. Every advisory listed here is fixed only in node-tar 8, and no npm release bundles or accepts node-tar 8 (the newest npm, 12.2.3, depends on tar ^7.5.22), so there is no release to move to; the vulnerable code is present. What bounds it: node-tar only unpacks package tarballs that npm itself fetches from the registry, npm runs only as the unprivileged sandbox user, inside a task of its own that is discarded when the run ends, with the repository's own tree and the proxy credential for its registries and nothing else (no platform credential, no clone token, no cloud role), and an archive that escapes its directory can reach only what that user can already write. This exception is for these CVE ids on this one component and expires on 2027-01-18 (30 days after 2026-12-19): verifier/check-vex.sh refuses the document after that date, so the next change either finds a fixed npm or renews this reasoning on purpose."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-140246"
+      },
+      "products": [
+        {
+          "@id": "pkg:npm/tar@7.5.24"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "The image's npm (the Node base image's own) bundles node-tar 7.5.24 under /usr/local/lib/node_modules/npm/node_modules/tar, the release fix-npm-bundled.sh raises it to. Every advisory listed here is fixed only in node-tar 8, and no npm release bundles or accepts node-tar 8 (the newest npm, 12.2.3, depends on tar ^7.5.22), so there is no release to move to; the vulnerable code is present. What bounds it: node-tar only unpacks package tarballs that npm itself fetches from the registry, npm runs only as the unprivileged sandbox user, inside a task of its own that is discarded when the run ends, with the repository's own tree and the proxy credential for its registries and nothing else (no platform credential, no clone token, no cloud role), and an archive that escapes its directory can reach only what that user can already write. This exception is for these CVE ids on this one component and expires on 2027-01-18 (30 days after 2026-12-19): verifier/check-vex.sh refuses the document after that date, so the next change either finds a fixed npm or renews this reasoning on purpose."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-140247"
+      },
+      "products": [
+        {
+          "@id": "pkg:npm/tar@7.5.24"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "The image's npm (the Node base image's own) bundles node-tar 7.5.24 under /usr/local/lib/node_modules/npm/node_modules/tar, the release fix-npm-bundled.sh raises it to. Every advisory listed here is fixed only in node-tar 8, and no npm release bundles or accepts node-tar 8 (the newest npm, 12.2.3, depends on tar ^7.5.22), so there is no release to move to; the vulnerable code is present. What bounds it: node-tar only unpacks package tarballs that npm itself fetches from the registry, npm runs only as the unprivileged sandbox user, inside a task of its own that is discarded when the run ends, with the repository's own tree and the proxy credential for its registries and nothing else (no platform credential, no clone token, no cloud role), and an archive that escapes its directory can reach only what that user can already write. This exception is for these CVE ids on this one component and expires on 2027-01-18 (30 days after 2026-12-19): verifier/check-vex.sh refuses the document after that date, so the next change either finds a fixed npm or renews this reasoning on purpose."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-140248"
+      },
+      "products": [
+        {
+          "@id": "pkg:npm/tar@7.5.24"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "The image's npm (the Node base image's own) bundles node-tar 7.5.24 under /usr/local/lib/node_modules/npm/node_modules/tar, the release fix-npm-bundled.sh raises it to. Every advisory listed here is fixed only in node-tar 8, and no npm release bundles or accepts node-tar 8 (the newest npm, 12.2.3, depends on tar ^7.5.22), so there is no release to move to; the vulnerable code is present. What bounds it: node-tar only unpacks package tarballs that npm itself fetches from the registry, npm runs only as the unprivileged sandbox user, inside a task of its own that is discarded when the run ends, with the repository's own tree and the proxy credential for its registries and nothing else (no platform credential, no clone token, no cloud role), and an archive that escapes its directory can reach only what that user can already write. This exception is for these CVE ids on this one component and expires on 2027-01-18 (30 days after 2026-12-19): verifier/check-vex.sh refuses the document after that date, so the next change either finds a fixed npm or renews this reasoning on purpose."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-140249"
+      },
+      "products": [
+        {
+          "@id": "pkg:npm/tar@7.5.24"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "The image's npm (the Node base image's own) bundles node-tar 7.5.24 under /usr/local/lib/node_modules/npm/node_modules/tar, the release fix-npm-bundled.sh raises it to. Every advisory listed here is fixed only in node-tar 8, and no npm release bundles or accepts node-tar 8 (the newest npm, 12.2.3, depends on tar ^7.5.22), so there is no release to move to; the vulnerable code is present. What bounds it: node-tar only unpacks package tarballs that npm itself fetches from the registry, npm runs only as the unprivileged sandbox user, inside a task of its own that is discarded when the run ends, with the repository's own tree and the proxy credential for its registries and nothing else (no platform credential, no clone token, no cloud role), and an archive that escapes its directory can reach only what that user can already write. This exception is for these CVE ids on this one component and expires on 2027-01-18 (30 days after 2026-12-19): verifier/check-vex.sh refuses the document after that date, so the next change either finds a fixed npm or renews this reasoning on purpose."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-140250"
+      },
+      "products": [
+        {
+          "@id": "pkg:npm/tar@7.5.24"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "The image's npm (the Node base image's own) bundles node-tar 7.5.24 under /usr/local/lib/node_modules/npm/node_modules/tar, the release fix-npm-bundled.sh raises it to. Every advisory listed here is fixed only in node-tar 8, and no npm release bundles or accepts node-tar 8 (the newest npm, 12.2.3, depends on tar ^7.5.22), so there is no release to move to; the vulnerable code is present. What bounds it: node-tar only unpacks package tarballs that npm itself fetches from the registry, npm runs only as the unprivileged sandbox user, inside a task of its own that is discarded when the run ends, with the repository's own tree and the proxy credential for its registries and nothing else (no platform credential, no clone token, no cloud role), and an archive that escapes its directory can reach only what that user can already write. This exception is for these CVE ids on this one component and expires on 2027-01-18 (30 days after 2026-12-19): verifier/check-vex.sh refuses the document after that date, so the next change either finds a fixed npm or renews this reasoning on purpose."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-140251"
+      },
+      "products": [
+        {
+          "@id": "pkg:npm/tar@7.5.24"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "The image's npm (the Node base image's own) bundles node-tar 7.5.24 under /usr/local/lib/node_modules/npm/node_modules/tar, the release fix-npm-bundled.sh raises it to. Every advisory listed here is fixed only in node-tar 8, and no npm release bundles or accepts node-tar 8 (the newest npm, 12.2.3, depends on tar ^7.5.22), so there is no release to move to; the vulnerable code is present. What bounds it: node-tar only unpacks package tarballs that npm itself fetches from the registry, npm runs only as the unprivileged sandbox user, inside a task of its own that is discarded when the run ends, with the repository's own tree and the proxy credential for its registries and nothing else (no platform credential, no clone token, no cloud role), and an archive that escapes its directory can reach only what that user can already write. This exception is for these CVE ids on this one component and expires on 2027-01-18 (30 days after 2026-12-19): verifier/check-vex.sh refuses the document after that date, so the next change either finds a fixed npm or renews this reasoning on purpose."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-140252"
+      },
+      "products": [
+        {
+          "@id": "pkg:npm/tar@7.5.24"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "The image's npm (the Node base image's own) bundles node-tar 7.5.24 under /usr/local/lib/node_modules/npm/node_modules/tar, the release fix-npm-bundled.sh raises it to. Every advisory listed here is fixed only in node-tar 8, and no npm release bundles or accepts node-tar 8 (the newest npm, 12.2.3, depends on tar ^7.5.22), so there is no release to move to; the vulnerable code is present. What bounds it: node-tar only unpacks package tarballs that npm itself fetches from the registry, npm runs only as the unprivileged sandbox user, inside a task of its own that is discarded when the run ends, with the repository's own tree and the proxy credential for its registries and nothing else (no platform credential, no clone token, no cloud role), and an archive that escapes its directory can reach only what that user can already write. This exception is for these CVE ids on this one component and expires on 2027-01-18 (30 days after 2026-12-19): verifier/check-vex.sh refuses the document after that date, so the next change either finds a fixed npm or renews this reasoning on purpose."
+    }
+  ]
+}

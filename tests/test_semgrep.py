@@ -120,6 +120,16 @@ class LockFilesTest(unittest.TestCase):
         self.assertNotIn("pip", names, "the installer is not part of the install")
         self.assertNotIn("setuptools", names)
 
+    def test_mcp_is_the_documented_override_and_nothing_else_deviates_from_what_semgrep_requires(self):
+        text = SEMGREP_LOCK.read_text()
+        self.assertIn("mcp==1.30.0 \\\n", text, "the fixed release is locked in place of the 1.29.0 semgrep requires")
+        self.assertNotIn("mcp==1.29.0 \\\n", text)
+        block = text[text.index("mcp==1.30.0") : text.index("mdurl==")]
+        for needle in ("OVERRIDE", "CVE-2026-115563", "requires mcp==1.29.0", "Remove this override", "The one semgrep override: mcp"):
+            self.assertIn(needle, " ".join(block.replace("#", " ").split()))
+        self.assertEqual(len(re.findall(r"--hash=sha256:[0-9a-f]{64}", block)), 2, "the wheel's and the source's hashes")
+        self.assertEqual(text.count("OVERRIDE"), 1, "one override in the lock, and this is it")
+
     def test_the_header_says_how_to_regenerate_it(self):
         self.assertIn("Bumping semgrep", SEMGREP_LOCK.read_text())
         self.assertIn("Bumping semgrep", PYTHON_LOCK.read_text())
@@ -135,6 +145,12 @@ class LockFilesTest(unittest.TestCase):
             "--require-hashes --only-binary :all: --no-deps",
             "`/usr/local/bin/semgrep` is a root-owned wrapper",
             "python -I",
+            "### The one semgrep override: mcp",
+            "mcp==1.29.0",
+            "mcp==1.30.0",
+            "CVE-2026-115563",
+            "pip check",
+            "Remove the override when",
         ):
             self.assertIn(needle, text)
 
@@ -255,6 +271,9 @@ case "${1:-}" in
       shift
     done
     case "$sub" in
+      check)
+        if [ -n "${FAKE_PIP_CHECK:-}" ]; then printf '%s\n' "$FAKE_PIP_CHECK"; exit 1; fi
+        ;;
       install)
         [ -z "${FAKE_PIP_STATUS:-}" ] || exit "$FAKE_PIP_STATUS"
         mkdir -p "$site"
@@ -359,7 +378,8 @@ class InstallSemgrepTest(TempDirCase):
             "# header\n"
             "semgrep==1.183.0 \\\n    --hash=sha256:%s\n"
             "click==8.4.2 \\\n    --hash=sha256:%s \\\n    --hash=sha256:%s\n    # via semgrep\n"
-            "ruamel-yaml==0.19.1 \\\n    --hash=sha256:%s\n" % ("1" * 64, "2" * 64, "3" * 64, "4" * 64)
+            "mcp==1.30.0 \\\n    --hash=sha256:%s\n    # via semgrep\n"
+            "ruamel-yaml==0.19.1 \\\n    --hash=sha256:%s\n" % ("1" * 64, "2" * 64, "3" * 64, "5" * 64, "4" * 64)
         )
         self.downloads = self.dir / "downloads"
         self.downloads.mkdir()
@@ -426,7 +446,7 @@ class InstallSemgrepTest(TempDirCase):
         for kept in ("bin/python3", "bin/python3.13", "bin/semgrep", "lib/python3.13/os.py", "lib/python3.13/ensurepip/__init__.py"):
             self.assertTrue((python / kept).exists(), kept)
         installed = sorted(p.name for p in site.glob("*.dist-info"))
-        self.assertEqual(installed, ["click-8.4.2.dist-info", "ruamel_yaml-0.19.1.dist-info", "semgrep-1.183.0.dist-info"])
+        self.assertEqual(installed, ["click-8.4.2.dist-info", "mcp-1.30.0.dist-info", "ruamel_yaml-0.19.1.dist-info", "semgrep-1.183.0.dist-info"])
 
     def test_the_wrapper_is_a_small_script_that_runs_the_pinned_interpreter_isolated(self):
         output, status = self.install()
@@ -543,6 +563,37 @@ class InstallSemgrepTest(TempDirCase):
         output, status = self.install(env={"FAKE_PIP_STATUS": "1"})
         self.assertNotEqual(status, 0, output)
         self.assertFalse((self.bin / "semgrep").exists())
+
+    def test_pip_check_may_report_the_documented_mcp_override_and_only_that(self):
+        override = "semgrep 1.183.0 has requirement mcp==1.29.0, but you have mcp 1.30.0."
+        output, status = self.install(env={"FAKE_PIP_CHECK": override})
+        self.assertEqual(status, 0, output)
+        self.assertIn("pip check: the documented override only", output)
+        self.assertTrue((self.bin / "semgrep").exists())
+
+    def test_any_other_pip_check_finding_fails_the_build(self):
+        override = "semgrep 1.183.0 has requirement mcp==1.29.0, but you have mcp 1.30.0."
+        for what, finding in (
+            ("another package", "semgrep 1.183.0 has requirement click==8.4.1, but you have click 8.4.2."),
+            ("another mcp version", "semgrep 1.183.0 has requirement mcp==1.29.0, but you have mcp 1.30.1."),
+            ("another requirement of semgrep", "semgrep 1.183.0 has requirement mcp==1.28.0, but you have mcp 1.30.0."),
+            ("another requirer", "other 1.0 has requirement mcp==1.29.0, but you have mcp 1.30.0."),
+            ("a missing package", "semgrep 1.183.0 requires ruamel-yaml, which is not installed."),
+            ("the override and one more", override + "\nsemgrep 1.183.0 has requirement click==8.4.1, but you have click 8.4.2."),
+        ):
+            with self.subTest(what=what):
+                self.setUp()
+                output, status = self.install(env={"FAKE_PIP_CHECK": finding})
+                self.assertEqual(status, 1, output)
+                self.assertIn("pip check reports something other than the one documented override", output)
+                self.assertFalse((self.bin / "semgrep").exists())
+
+    def test_a_lock_without_the_fixed_mcp_is_refused_before_pip_check_is_trusted(self):
+        lock = self.scripts / "semgrep.lock"
+        lock.write_text(lock.read_text().replace("mcp==1.30.0", "mcp==1.29.0"))
+        output, status = self.install()
+        self.assertEqual(status, 1, output)
+        self.assertIn("semgrep.lock does not pin mcp==1.30.0", output)
 
     def test_a_semgrep_of_another_release_than_the_pinned_one_fails_the_build(self):
         output, status = self.install(env={"FAKE_SEMGREP_VERSION": "1.182.0"})

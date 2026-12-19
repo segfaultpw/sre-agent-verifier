@@ -1018,6 +1018,9 @@ and python-build-standalone release.
    mv ~/.cache/semgrep-lock/new.lock semgrep.lock
    ```
 
+   Then apply the one override the lock carries (`mcp`, see "The one semgrep override: mcp" below):
+   `pip-compile` writes semgrep's own `mcp==1.29.0` there, and the lock keeps the fixed release instead.
+
 2. Check the wheels exist for both architectures (a package that has no `manylinux` wheel for
    CPython 3.13 on `aarch64` fails the arm64 leg only):
 
@@ -1037,6 +1040,30 @@ and python-build-standalone release.
 5. Run `python3 -I -m unittest discover -s tests`, `verifier/test/contract.sh RUNTIME` for every
    runtime, and the Trivy step as the workflow runs it. A pin Trivy reports as fixable HIGH or
    CRITICAL is raised in `semgrep.in` by constraint (`pip-compile` then keeps the rest).
+
+### The one semgrep override: mcp
+
+Every semgrep release (1.183.0 to 1.190.0 when this was written) requires `mcp==1.29.0`, which carries
+CVE-2026-115563 and is fixed in 1.30.0, so the image scan gate (a fixable HIGH) refuses any image that
+installs it. `semgrep.lock` therefore locks **`mcp==1.30.0`** with its own hashes, in the same form as every
+other package, under a comment that says it is an override. The two releases ask for exactly the same
+dependencies, and semgrep's `--version` and `scan` do not import `mcp` (only its `mcp` subcommand does,
+which no image uses); `contract.sh` proves in every image that the pinned semgrep reports its version and
+finds a rule's match. What this costs is a failing `pip check`, and it is allowed exactly once:
+`install-semgrep.sh` accepts `pip check` output only when it is the single line
+`semgrep V has requirement mcp==1.29.0, but you have mcp 1.30.0.` for the semgrep release being installed,
+and fails the build on any other finding (another package, another mcp version, the override plus one more
+line), and on a lock that does not pin `mcp==1.30.0`. `tests/test_semgrep.py` pins all of it.
+
+When regenerating the lock for a new semgrep (step 1 above), replace the `mcp` entry `pip-compile` writes
+with the override: take the hashes of the fixed release from
+`curl -fsS https://pypi.org/pypi/mcp/1.30.0/json | jq -r '.urls[].digests.sha256' | sort`, keep the
+`# via semgrep` line and the `OVERRIDE` comment block, and check that the fixed `mcp` asks for nothing the
+lock lacks (`jq -r '.info.requires_dist[]'` on the same JSON). **Remove the override when** a semgrep
+release allows an `mcp` that Trivy does not report: lock `mcp` as `pip-compile` resolves it, delete the
+`OVERRIDE` comment, the `mcp_required`/`mcp_locked` block of `install-semgrep.sh` and the tests that name
+it, and let `pip check` pass clean. Move the override to a newer fixed `mcp` the same way, by changing the
+version in the lock, in `install-semgrep.sh` and in the tests, when Trivy reports a new CVE against 1.30.0.
 
 ### The shared static analysis corpus
 
@@ -1061,7 +1088,8 @@ organization or account name.
 ### The one scanner exception: pip's `pkg_resources` (CVE-2025-47273)
 
 The Trivy gate blocks every fixable HIGH or CRITICAL finding. One finding in the `python`
-image cannot be fixed by raising a library, and is recorded as a scoped exception instead.
+image cannot be fixed by raising a library, and is recorded as a scoped exception instead. (The
+`node` image has the only other one, the next section; no other image has any.)
 
 | | |
 | --- | --- |
@@ -1069,8 +1097,8 @@ image cannot be fixed by raising a library, and is recorded as a scoped exceptio
 | Where it comes from | the `pkg:pypi/setuptools@70.3.0` entry of pip's own `pip/_vendor/bom.cdx.json`; there is no setuptools package in the image |
 | What the image really holds | only `pip/_vendor/pkg_resources/__init__.py` (and its licence). `PackageIndex` lives in `setuptools/package_index.py`, which is absent |
 | Why not drop or bump it | pip cannot use `pkg_resources` on Python 3.14, but pip-tools (`pip-compile`, `pip-sync`) and other tools import `pip._vendor.pkg_resources`, so a repository's baseline would fail in this image and pass in the stock one; pip's own `vendor.txt` pins setuptools 70.3.0 for it, and the latest setuptools (84.0.0) no longer ships `pkg_resources` at all |
-| The exception | `verifier/images/python/pip-pkg-resources.openvex.json`: OpenVEX, `not_affected`, `vulnerable_code_not_present`, one statement, one CVE, one purl. The workflow's Trivy step passes every `verifier/images/<runtime>/*.openvex.json` with `--vex`; only the python image has one |
-| What pins its scope | `verifier/check-vex.sh`, which the publishing workflow runs before every scan, refuses any document that is not exactly this exception, and any document in another runtime's directory; `tests/test_check_vex.py` holds the same rules, and `tests/test_images.py` fails if another OpenVEX document appears under `verifier/` |
+| The exception | `verifier/images/python/pip-pkg-resources.openvex.json`: OpenVEX, `not_affected`, `vulnerable_code_not_present`, one statement, one CVE, one purl. The workflow's Trivy step passes every `verifier/images/<runtime>/*.openvex.json` with `--vex` |
+| What pins its scope | `verifier/check-vex.sh`, which the publishing workflow runs before every scan, refuses any document that is not exactly this exception, and any document in the directory of a runtime that is allowed none; `tests/test_check_vex.py` holds the same rules, and `tests/test_images.py` fails if another OpenVEX document appears under `verifier/` |
 
 Evidence (Trivy 0.58.1, the workflow's flags `--severity HIGH,CRITICAL --ignore-unfixed --exit-code 1`,
 the python image built from this tree, 2026-10-07):
@@ -1084,6 +1112,26 @@ the python image built from this tree, 2026-10-07):
 
 The exception is removed when pip vendors a fixed setuptools (or stops vendoring `pkg_resources`):
 delete the document, and the Trivy step goes back to suppressing nothing.
+
+### The second scanner exception: npm's bundled node-tar (21 CVEs, until 2027-01-18)
+
+The `node` image's npm bundles node-tar, and `fix-npm-bundled.sh` raises it to 7.5.24, the floor the
+Dockerfile names. The 21 advisories below are fixed only in node-tar 8, and no npm release
+bundles or accepts node-tar 8 (the newest, npm 12.2.3, depends on `tar ^7.5.22`), so there is no
+release to move to and the gate cannot be satisfied by a bump.
+
+| | |
+| --- | --- |
+| What the scan reports | `pkg:npm/tar@7.5.24` at `/usr/local/lib/node_modules/npm/node_modules/tar`: CVE-2026-140118, CVE-2026-140119, CVE-2026-140229, CVE-2026-140230, CVE-2026-140231, CVE-2026-140234, CVE-2026-140235, CVE-2026-140236, CVE-2026-140238, CVE-2026-140239, CVE-2026-140240, CVE-2026-140241, CVE-2026-140244, CVE-2026-140245, CVE-2026-140246, CVE-2026-140247, CVE-2026-140248, CVE-2026-140249, CVE-2026-140250, CVE-2026-140251, CVE-2026-140252 (all HIGH, fixed in 8.0.0, one in 8.0.2) |
+| What it is not | not a claim that the code is absent: it is present, which is why the justification is `inline_mitigations_already_exist` and not `vulnerable_code_not_present` |
+| Why it is bounded | node-tar only unpacks the package tarballs npm itself fetches from the registry. npm runs only as the unprivileged `sandbox` user, inside a task of its own that is discarded when the run ends, with the repository's tree and the `setup` proxy credential for that runtime's registries and nothing else (no platform credential, no clone token, no cloud role). An archive that escapes its directory can reach what that user can already write |
+| The exception | `verifier/images/node/npm-bundled-tar.openvex.json`: OpenVEX, one statement for each of the 21 CVEs, each `not_affected`, `inline_mitigations_already_exist`, the one purl `pkg:npm/tar@7.5.24`, each with the reasoning above in its `impact_statement` |
+| What pins its scope | `verifier/check-vex.sh` refuses a document that is not exactly those 21 ids on that purl (one more, one fewer, one swapped, another version or package, another justification or status, an extra field), and refuses the document from **2027-01-19** on (30 days after 2026-12-19): the check fails the publishing workflow's Trivy step, so the exception ends unless someone renews it on purpose, after looking again for an npm that bundles a fixed node-tar. `tests/test_check_vex.py` holds all of it, and `tests/test_images.py` fails if a third OpenVEX document appears |
+
+The exception is removed when an npm release bundles node-tar 8 (or a 7.x that fixes these): delete the
+document and the `node` case of `check-vex.sh`, and raise the `--min tar@` floor of the node
+Dockerfile. If the exception is still needed after its date, renew it by changing the date in
+`check-vex.sh` and in the document's text together, and say why in the commit.
 
 ### Bumping pip or Python in the python image
 

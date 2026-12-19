@@ -18,6 +18,7 @@ from support import (
 )
 
 VEX = IMAGES / "python" / "pip-pkg-resources.openvex.json"
+NODE_VEX = IMAGES / "node" / "npm-bundled-tar.openvex.json"
 PYTHON_DIR = IMAGES / "python"
 FROM_LINE = re.compile(r"^FROM\s+(\S+?)@sha256:([0-9a-f]{64})")
 
@@ -270,9 +271,9 @@ class JavaImageFloorsTest(unittest.TestCase):
 
 
 class ScannerExceptionTest(unittest.TestCase):
-    def test_is_the_only_openvex_document_under_verifier_and_it_is_the_python_images(self):
+    def test_are_the_only_two_openvex_documents_under_verifier_the_node_images_and_the_python_images(self):
         documents = sorted(VERIFIER.glob("**/*.openvex.json"))
-        self.assertEqual(documents, [VEX])
+        self.assertEqual(documents, [NODE_VEX, VEX])
 
     def test_holds_one_statement_for_one_cve_on_one_package_and_nothing_broader(self):
         vex = json.loads(VEX.read_text())
@@ -300,6 +301,22 @@ class ScannerExceptionTest(unittest.TestCase):
             "removed when pip vendors a fixed setuptools",
         ]:
             self.assertIn(text, contract)
+
+
+    def test_the_contract_documents_the_second_exception_its_reasons_and_its_end(self):
+        contract = " ".join(read(CONTRACT).split())
+        for text in [
+            "### The second scanner exception: npm's bundled node-tar (21 CVEs, until 2027-01-18)",
+            "pkg:npm/tar@7.5.24",
+            "npm-bundled-tar.openvex.json",
+            "inline_mitigations_already_exist",
+            "fixed only in node-tar 8",
+            "refuses the document from **2027-01-19** on",
+            "The exception is removed when an npm release bundles node-tar 8",
+        ]:
+            self.assertIn(text, contract)
+        for cve in json.loads(NODE_VEX.read_text())["statements"]:
+            self.assertIn(cve["vulnerability"]["name"], contract)
 
 
 class DocumentedProceduresTest(unittest.TestCase):
