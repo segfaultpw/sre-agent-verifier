@@ -38,6 +38,7 @@ case "${FAKE_MODE:-edit}" in
     ;;
   none) ;;
   fail) echo "resolution failed: boom" >&2; exit 1 ;;
+  loudfail) for i in $(seq 1 200); do echo "noise line $i of the resolver, padding padding padding" >&2; done; echo "the last line says why" >&2; exit 1 ;;
   dirty_last)
     rewrite
     case "$tool ${1:-}" in "poetry add" | "pipenv upgrade") ;; *) echo '# dirty' >>"$dir/$FAKE_MANIFEST_NAME" ;; esac
@@ -148,7 +149,7 @@ POETRY_LOCK = ["lock", "--no-interaction", "--no-plugins"]
 def kinds():
     """One entry per new row, in the shape tests/lockfile_support.fixtures() has. `calls` is every call of
     the tools in order as (tool, argv); `{HOME}`, `{REPO}` and `{ROOT}` are filled in by the test."""
-    venv = ("uv", ["venv", "--seed", "--python", "{ROOT}/usr/local/bin/python3", "{HOME}/lockenv"])
+    venv = ("uv", ["venv", "--python", "{ROOT}/usr/local/bin/python3", "{HOME}/lockenv"])
     return {
         "uv": dict(
             eco="PyPI", tool="uv", lock="uv.lock", manifest="pyproject.toml", dir="", manifest_text=PYPROJECT,

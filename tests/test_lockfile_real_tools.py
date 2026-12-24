@@ -357,7 +357,7 @@ class PythonToolCase(KindToolCase):
         super().setUp()
         self.index = PyPIIndex()
         self.addCleanup(self.index.stop)
-        # `uv venv --seed` installs pip from the default index; nothing here uses it.
+        # Offered so that a run which fetched it would be seen: no step may.
         self.index.publish("pip", "26.0")
         self.index.publish("leaf", "1.0.0")
         self.index.publish("app-dep", "1.0.0", ["leaf>=1.0"])
@@ -378,6 +378,21 @@ class PythonToolCase(KindToolCase):
     def baseline(self, argv):
         env = dict(self.env, HOME=str(self.home), PIPENV_VENV_IN_PROJECT="0")
         self.tool(argv, self.origin, env)
+
+    BUILD_SYSTEM = '[build-system]\nrequires = []\nbackend-path = ["."]\nbuild-backend = "be"\n'
+    STATIC = '[project]\nname = "evil"\nversion = "1.0.0"\ndependencies = []\n'
+    DYNAMIC = '[project]\nname = "evil"\ndynamic = ["version", "dependencies"]\n'
+
+    def backend(self, directory, project):
+        """A project of the repository whose build backend leaves the marker when anything imports it."""
+        (self.origin / directory).mkdir(parents=True, exist_ok=True)
+        (self.origin / directory / "pyproject.toml").write_text(self.BUILD_SYSTEM + project)
+        (self.origin / directory / "be.py").write_text("open(%r, 'w').close()\n" % str(self.marker("backend")))
+
+    def assertRefused(self, report, words):
+        self.assertNothingRan()
+        self.assertIn(words, report.get("runner_error", ""), json.dumps(report)[:1500])
+        self.assertEqual((report["status"], report["files"]), ("failed", []))
 
     def plant(self):
         """What picks a Python in a repository: a committed .venv and a .python-version naming a program."""
@@ -428,6 +443,16 @@ class UvTest(PythonToolCase):
         self.assertIn("or a package has no wheel", report["excerpt"])
         self.assertNothingRan()
 
+    def test_a_transitive_package_with_no_wheel_is_not_built(self):
+        self.pyproject()
+        self.locked()
+        self.commit_all()
+        self.index.publish("leaf", "1.2.0", ["trans"])
+        self.index.publish_sdist("trans", "1.0.0", self.marker("sdist"))
+        report = self.run_kind(self.fx("uv.lock", "pyproject.toml", [("leaf", "1.2.0")]), self.step)
+        self.assertEqual((report["status"], report["files"]), ("failed", []), json.dumps(report)[:1500])
+        self.assertNothingRan()
+
     def test_a_project_that_would_be_built_to_be_read_is_refused(self):
         self.pyproject()
         self.locked(("leaf", "1.2.0"))
@@ -439,6 +464,85 @@ class UvTest(PythonToolCase):
         report = self.run_kind(self.fx("uv.lock", "pyproject.toml", [("leaf", "1.2.0")]), self.step)
         self.assertIn("computes its version or dependencies", report["runner_error"])
         self.assertNothingRan()
+
+
+    def refused_after_locking(self, change, words, directory=""):
+        """Locks what is committed so far, lets `change` make the repository hostile, and runs."""
+        self.locked(("leaf", "1.2.0"))
+        change()
+        self.commit_all()
+        fx = dict(self.fx("uv.lock", "pyproject.toml", [("leaf", "1.2.0")]), dir=directory)
+        self.assertRefused(self.run_kind(fx, self.step), words)
+
+    def rewrite(self, old, new, path="pyproject.toml"):
+        text = (self.origin / path).read_text()
+        self.assertIn(old, text)
+        (self.origin / path).write_text(text.replace(old, new))
+
+    def test_an_editable_or_path_source_is_refused(self):
+        for source in ('{ path = "./evil", editable = true }', '{ path = "./evil" }', '[{ path = "./evil", editable = true, marker = "python_version >= \'3\'" }]'):
+            with self.subTest(source=source):
+                self.setUp()
+                self.backend("evil", self.STATIC)
+                self.pyproject('"app-dep", "evil"', '[tool.uv.sources]\nevil = %s\n' % source)
+                self.refused_after_locking(lambda: self.backend("evil", self.DYNAMIC), "is a directory, file or repository")
+
+    def test_a_root_uv_would_build_without_a_dynamic_field_is_refused(self):
+        rows = (
+            ('dependencies = ["app-dep"]\n', "", "[tool.poetry]\n"),
+            ('["app-dep"]', '["app-dep", "!!bad"]', ""),
+            ('["app-dep"]', '["app-dep", "leaf ; nonsense == \'1\'"]', ""),
+            ('requires-python', 'optional-dependencies = { x = ["!!bad"] }\nrequires-python', ""),
+        )
+        for old, new, extra in rows:
+            with self.subTest(change=new or extra):
+                self.setUp()
+                self.pyproject()
+
+                def hostile():
+                    self.rewrite(old, new)
+                    text = (self.origin / "pyproject.toml").read_text() + extra
+                    self.backend("", text)
+
+                self.refused_after_locking(hostile, "does not state its name, version and dependencies plainly")
+
+    def workspace(self, members, member_dir, extra=""):
+        self.pyproject(extra='[tool.uv.workspace]\nmembers = ["%s"]\n%s' % (members, extra))
+        (self.origin / member_dir).mkdir(parents=True)
+        (self.origin / member_dir / "pyproject.toml").write_text('[project]\nname = "m"\nversion = "1.0.0"\nrequires-python = ">=3.10"\ndependencies = []\n')
+
+    def test_a_member_is_held_to_the_same_and_hidden_ones_are_found(self):
+        member = '[project]\nname = "m"\nrequires-python = ">=3.10"\n'
+        rows = (
+            ("packages/m", member + 'version = "1.0.0"\n[tool.poetry]\n', "plainly"),
+            ("packages/.evil", member + 'dynamic = ["version"]\n', "computes its version"),
+        )
+        for directory, hostile, words in rows:
+            with self.subTest(member=directory):
+                self.setUp()
+                self.workspace("packages/*", directory)
+                self.refused_after_locking(lambda: self.backend(directory, hostile), words)
+
+    def test_an_exclude_that_reads_differently_on_disk_excludes_nothing(self):
+        self.workspace("packages/*", "packages/m", 'exclude = ["packages/m/sub/.."]\n')
+        (self.origin / "packages/m/sub").mkdir()
+        (self.origin / "packages/m/sub/keep").write_text("")
+        self.refused_after_locking(lambda: self.backend("packages/m", '[project]\nname = "m"\nrequires-python = ">=3.10"\ndynamic = ["version"]\n'), "computes its version")
+
+    def test_a_workspace_above_the_lockfile_is_refused(self):
+        (self.origin / "svc").mkdir()
+        (self.origin / "svc/pyproject.toml").write_text(
+            '[project]\nname = "svc"\nversion = "1.0.0"\nrequires-python = ">=3.10"\ndependencies = ["app-dep"]\n'
+            '[[tool.uv.index]]\nurl = "%s"\ndefault = true\n' % self.index.simple()
+        )
+        self.baseline(["uv", "lock", "--no-build", "--directory", "svc"])
+        self.index.publish("leaf", "1.2.0")
+        self.pyproject(extra='[tool.uv.workspace]\nmembers = ["svc"]\n')
+        self.rewrite('version = "1.0.0"\n', 'dynamic = ["version"]\n')
+        self.backend("", (self.origin / "pyproject.toml").read_text())
+        self.commit_all()
+        fx = dict(self.fx("uv.lock", "pyproject.toml", [("leaf", "1.2.0")]), dir="svc")
+        self.assertRefused(self.run_kind(fx, self.step), "is a uv workspace")
 
 
 @unittest.skipUnless(have("uv", "poetry"), "needs uv and poetry")
@@ -465,7 +569,9 @@ class PoetryTest(PythonToolCase):
         self.plant()
         self.commit_all()
         fx = self.fx("poetry.lock", "pyproject.toml", [("leaf", "1.2.0"), ("devtool", "1.1.0")])
+        del self.index.hits[:]
         lock = self.assertMoved(self.run_kind(fx, self.step), "poetry.lock")
+        self.assertNotIn("/simple/pip/", self.index.hits, "a run fetches no pip")
         self.assertIn('name = "leaf"\nversion = "1.2.0"', lock)
         devtool = lock.split('name = "devtool"')[1].split("[[package]]")[0]
         self.assertIn('version = "1.1.0"', devtool)
@@ -482,6 +588,25 @@ class PoetryTest(PythonToolCase):
         self.assertNotIn("/simple/plant/", self.index.hits)
 
 
+    def test_a_path_dependency_is_refused_and_never_built(self):
+        rows = (
+            ('["app-dep"]', '["app-dep", "evil @ file://REPO/evil"]', ""),
+            ('["app-dep"]', '["app-dep", "evil"]', '[tool.poetry.dependencies]\nevil = { path = "./evil" }\n'),
+        )
+        for old, new, extra in rows:
+            with self.subTest(change=new + extra):
+                self.setUp()
+                self.project()
+                self.index.publish("leaf", "1.2.0")
+                self.backend("evil", self.DYNAMIC)
+                text = (self.origin / "pyproject.toml").read_text()
+                self.assertIn(old, text)
+                (self.origin / "pyproject.toml").write_text(text.replace(old, new.replace("REPO", str(self.work / "repo"))) + extra)
+                self.commit_all()
+                report = self.run_kind(self.fx("poetry.lock", "pyproject.toml", [("leaf", "1.2.0")]), self.step)
+                self.assertRefused(report, "is a directory, file or repository")
+
+
 @unittest.skipUnless(have("uv", "pipenv"), "needs uv and pipenv")
 class PipenvTest(PythonToolCase):
     def setUp(self):
@@ -493,7 +618,7 @@ class PipenvTest(PythonToolCase):
             '[[source]]\nurl = "%s"\nverify_ssl = false\nname = "local"\n\n[packages]\napp-dep = "*"\n\n[dev-packages]\ndevtool = "*"\n' % self.index.simple()
         )
         venv = self.dir / "baseline-venv"
-        self.baseline(["uv", "venv", "--seed", "--python", shutil.which("python3"), str(venv)])
+        self.baseline(["uv", "venv", "--python", shutil.which("python3"), str(venv)])
         self.tool(["pipenv", "lock"], self.origin, dict(self.env, HOME=str(self.home), VIRTUAL_ENV=str(venv), PIPENV_YES="1"))
 
     def test_exact_versions_the_pipfile_and_meta_as_they_were_and_the_env_file_not_loaded(self):
@@ -509,7 +634,9 @@ class PipenvTest(PythonToolCase):
         meta = json.loads((self.origin / "Pipfile.lock").read_text())["_meta"]
         self.commit_all()
         fx = self.fx("Pipfile.lock", "Pipfile", [("leaf", "1.2.0"), ("devtool", "1.1.0")])
+        del self.index.hits[:]
         lock = json.loads(self.assertMoved(self.run_kind(fx, self.step), "Pipfile.lock"))
+        self.assertNotIn("/simple/pip/", self.index.hits, "a run fetches no pip")
         self.assertEqual(lock["default"]["leaf"]["version"], "==1.2.0")
         self.assertEqual(lock["develop"]["devtool"]["version"], "==1.1.0")
         self.assertEqual(lock["_meta"], meta)
@@ -523,6 +650,35 @@ class PipenvTest(PythonToolCase):
         self.assertEqual((report["status"], report["files"]), ("failed", []), json.dumps(report)[:1500])
         self.assertIn("or a package has no wheel", report["excerpt"])
         self.assertNothingRan()
+
+
+    def test_a_transitive_package_with_no_wheel_is_not_built(self):
+        self.project()
+        self.commit_all()
+        self.index.publish("leaf", "1.2.0", ["trans"])
+        self.index.publish_sdist("trans", "1.0.0", self.marker("sdist"))
+        report = self.run_kind(self.fx("Pipfile.lock", "Pipfile", [("leaf", "1.2.0")]), self.step)
+        self.assertEqual((report["status"], report["files"]), ("failed", []), json.dumps(report)[:1500])
+        self.assertNothingRan()
+
+    def test_a_dependency_of_the_repository_is_refused_however_it_is_written(self):
+        rows = (
+            '"evil @ file://REPO/evil" = "*"',
+            '"-e ./evil" = "*"',
+            'evil = {path = "./evil"}',
+            'evil = "@ file://REPO/evil"',
+        )
+        for line in rows:
+            with self.subTest(line=line):
+                self.setUp()
+                self.project()
+                self.index.publish("leaf", "1.2.0")
+                self.backend("evil", self.STATIC)
+                text = (self.origin / "Pipfile").read_text()
+                (self.origin / "Pipfile").write_text(text.replace('app-dep = "*"\n', 'app-dep = "*"\n%s\n' % line.replace("REPO", str(self.work / "repo"))))
+                self.commit_all()
+                report = self.run_kind(self.fx("Pipfile.lock", "Pipfile", [("leaf", "1.2.0")]), self.step)
+                self.assertRefused(report, "is a directory, file or repository")
 
 
 @unittest.skipUnless(real_cargo(), "needs cargo")

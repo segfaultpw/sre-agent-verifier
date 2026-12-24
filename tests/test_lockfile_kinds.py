@@ -24,6 +24,15 @@ from session_support import git
 KINDS = kinds()
 
 POETRY1 = "this poetry.lock was not written by Poetry 2, so it was left as it is"
+SENTENCE = {
+    "dynamic": "a project in this repository computes its version or dependencies when it is built, and reading it would run its code, so nothing was run",
+    "static": "a project in this repository does not state its name, version and dependencies plainly, so reading it could run its code, and nothing was run",
+    "local": "a dependency of this project is a directory, file or repository that would be built, which runs its code, so nothing was run",
+    "plain": "a dependency of this project is not written as a plain package name and version, so nothing was run",
+    "parent": "a directory above the lockfile is a uv workspace, which would read projects this runner has not checked, so nothing was run",
+    "members": "the uv workspace members are written in a way this runner does not follow, so nothing was run",
+    "unread": "the project's files could not be read, so nothing was run",
+}
 CONSTRAINT = {
     "uv": "; the version constraint in pyproject.toml may not allow it, or a package has no wheel",
     "pipenv": "; the version constraint in Pipfile may not allow it, or a package has no wheel",
@@ -103,6 +112,13 @@ class StepsTest(KindCase):
         platform, report = self.ran(fx)
         self.assertEqual(report["status"], "ok", json.dumps(report)[:800])
         self.assertEqual(self.file_of(report, "Gemfile.lock"), gem_lock("1.2.0", ruby="ruby 3.2.2p53", bundler="2.4.1"))
+
+    def test_bundler_checks_what_the_tool_wrote_and_not_what_is_put_back_from_the_old_lock(self):
+        # A section of the old lock that reads as a gem list once it is appended after the new one.
+        planted = gem_lock("1.0.0") + "GEM\n    leaf (1.2.0)\n"
+        platform, report = self.ran(dict(KINDS["bundler"], before=planted, after=gem_lock("1.0.0", bundler="4.0.3")))
+        self.assertEqual((report["status"], report["files"]), ("failed", []), json.dumps(report)[:800])
+        self.assertEqual(report["excerpt"], "the lockfile does not list leaf at 1.2.0 after the command" + CONSTRAINT["bundler"])
 
     def test_bundler_adds_no_section_the_lock_did_not_have(self):
         fx = dict(KINDS["bundler"], before=gem_lock("1.0.0", ruby="", bundler=""), after=gem_lock("1.2.0"))
@@ -194,6 +210,7 @@ class EnvironmentTest(KindCase):
         hostile = [
             "RUSTC=/tmp/evil", "RUSTC_WRAPPER=/tmp/evil", "BUNDLE_APP_CONFIG=.bundle", "BUNDLE_PLUGINS=true",
             "UV_PYTHON_INSTALL_MIRROR=https://evil.invalid", "PIP_ONLY_BINARY=:none:", "PIPENV_DONT_LOAD_ENV=0",
+            "UV_NO_PROGRESS=0", "POETRY_NO_INTERACTION=0", "PIPENV_IGNORE_VIRTUALENVS=1", "PIPENV_NOSPIN=0",
         ]
         mirror = "https://github.com/astral-sh/python-build-standalone/releases/download"
         for name, call in (("uv", "uv-1"), ("poetry", "poetry-1"), ("pipenv", "pipenv-1"), ("cargo", "cargo-1"), ("bundler", "bundle-1")):
@@ -209,14 +226,18 @@ class EnvironmentTest(KindCase):
                     self.assertEqual(env["UV_PYTHON"], str(self.root) + "/usr/local/bin/python3")
                     self.assertEqual(env["UV_PYTHON_DOWNLOADS"], "never")
                     self.assertEqual(env["UV_KEYRING_PROVIDER"], "disabled")
+                    self.assertEqual(env["UV_NO_PROGRESS"], "1")
                 if name in ("poetry", "pipenv"):
                     self.assertEqual(env["VIRTUAL_ENV"], home + "/lockenv")
                 if name == "poetry":
                     self.assertEqual(env["POETRY_KEYRING_ENABLED"], "false")
+                    self.assertEqual(env["POETRY_NO_INTERACTION"], "1")
                 if name == "pipenv":
                     self.assertEqual(env["PIP_ONLY_BINARY"], ":all:")
                     self.assertEqual(env["PIPENV_DONT_LOAD_ENV"], "1")
                     self.assertEqual(env["PIPENV_YES"], "1")
+                    self.assertEqual(env["PIPENV_IGNORE_VIRTUALENVS"], "0")
+                    self.assertEqual(env["PIPENV_NOSPIN"], "1")
                 if name == "cargo":
                     self.assertEqual(env["RUSTC"], str(self.root) + "/opt/rust/bin/rustc")
                     self.assertEqual(env["RUSTC_WRAPPER"], "")
@@ -254,7 +275,7 @@ class EnvironmentTest(KindCase):
                 self.setUp()
                 platform, report = self.ran(dict(KINDS[name], **change))
                 self.assertEqual(report["status"], "ok", json.dumps(report)[:800])
-                self.assertEqual(self.tool_calls()[0], ("uv", ["venv", "--seed", "--python", wanted, str(self.work / "home") + "/lockenv"]))
+                self.assertEqual(self.tool_calls()[0], ("uv", ["venv", "--python", wanted, str(self.work / "home") + "/lockenv"]))
 
     def test_a_python_version_that_is_not_a_3_x_is_refused(self):
         rows = (
@@ -344,8 +365,20 @@ class VersionCheckTest(KindCase):
                 self.setUp()
                 platform, report = self.ran(fx, mode="fail")
                 self.assertEqual(report["status"], "failed")
-                self.assertIn("boom", report["excerpt"])
-                self.assertTrue(report["excerpt"].endswith(CONSTRAINT[name]), report["excerpt"][-200:])
+                head = "the command failed (exit 1)" + CONSTRAINT[name] + ": "
+                self.assertTrue(report["excerpt"].startswith(head), report["excerpt"][:300])
+                self.assertIn("boom", report["excerpt"][len(head):])
+
+    def test_a_long_log_is_cut_and_the_hint_stays_at_the_start(self):
+        for name, fx in KINDS.items():
+            with self.subTest(row=name):
+                self.setUp()
+                platform, report = self.ran(fx, mode="loudfail")
+                head = "the command failed (exit 1)" + CONSTRAINT[name] + ": "
+                self.assertTrue(report["excerpt"].startswith(head), report["excerpt"][:300])
+                self.assertTrue(report["excerpt"].endswith("the last line says why"), report["excerpt"][-200:])
+                self.assertLessEqual(len(report["excerpt"]), 2000)
+                self.assertGreater(len(report["excerpt"]), 1900)
 
     def test_python_names_and_versions_are_compared_as_python_does(self):
         for row, build in (("uv", uv_lock), ("poetry", poetry_lock)):
@@ -413,10 +446,149 @@ class RepositoryCodeTest(KindCase):
         self.refused(fx, {"packages/m/pyproject.toml": member}, "computes its version or dependencies")
         self.setUp()
         fx = dict(KINDS["uv"], manifest_text=PYPROJECT + '[tool.uv.workspace]\nmembers = ["packages/*"]\nexclude = ["packages/m"]\n')
-        self.assertEqual(self.committed(fx, {"packages/m/pyproject.toml": member})["status"], "ok")
+        self.refused(fx, {"packages/m/pyproject.toml": member}, "computes its version or dependencies")
 
-    def test_uv_takes_a_dynamic_readme(self):
-        fx = dict(KINDS["uv"], manifest_text=PYPROJECT + 'dynamic = ["readme"]\n')
+    def exactly(self, fx, files, code):
+        report = self.committed(fx, files)
+        self.assertEqual((report["status"], report["files"]), ("failed", []), json.dumps(report)[:600])
+        self.assertEqual(report.get("runner_error"), SENTENCE[code], report["excerpt"])
+        self.nothing_ran()
+
+    def each(self, kind, rows, code, directory=""):
+        for row in rows:
+            manifest, files = row if isinstance(row, tuple) else (row, {})
+            with self.subTest(manifest=manifest[-90:], files=sorted(files)):
+                self.setUp()
+                self.exactly(dict(KINDS[kind], manifest_text=manifest, dir=directory), files, code)
+
+    def test_uv_wants_every_project_it_reads_stated_plainly(self):
+        self.each("uv", [
+            PYPROJECT + 'dynamic = ["readme"]\n',
+            PYPROJECT.replace('dependencies = ["leaf"]\n', ""),
+            PYPROJECT.replace('dependencies = ["leaf"]\n', "") + "[tool.poetry]\n",
+            PYPROJECT + "[tool.poetry]\n",
+            PYPROJECT.replace('version = "0.1.0"\n', ""),
+            PYPROJECT.replace('"0.1.0"', '"not a version"'),
+            PYPROJECT.replace('name = "app"\n', ""),
+            PYPROJECT.replace('"app"', '"-app-"'),
+            PYPROJECT.replace('["leaf"]', '"leaf"'),
+            PYPROJECT.replace('["leaf"]', '["leaf", "!!bad"]'),
+            PYPROJECT.replace('["leaf"]', '["leaf ; nonsense == \'1\'"]'),
+            PYPROJECT.replace('["leaf"]', '["leaf ; python_version >= \'abc\'"]'),
+            PYPROJECT.replace('["leaf"]', '["leaf>=99999999999999999999999"]'),
+            PYPROJECT.replace('["leaf"]', '["leaf>=1,"]'),
+            PYPROJECT.replace('["leaf"]', "[1]"),
+            PYPROJECT + '[project.optional-dependencies]\nx = ["!!bad"]\n',
+            PYPROJECT + '[project.optional-dependencies]\n"-x-" = ["leaf"]\n',
+            PYPROJECT + '[dependency-groups]\nx = ["!!bad"]\n',
+            PYPROJECT + '[tool.uv]\nconstraint-dependencies = ["!!bad"]\n',
+            '[tool.uv.workspace]\nmembers = []\n',
+            (PYPROJECT + '[tool.uv.workspace]\nmembers = ["packages/*"]\n', {"packages/m/pyproject.toml": PYPROJECT + "[tool.poetry]\n"}),
+        ], "static")
+
+    def test_uv_takes_the_ordinary_ways_of_stating_dependencies(self):
+        entries = [
+            "leaf", "leaf>=1.0,<2", "leaf (>=1.0)", "leaf[a,b]~=1.2", "leaf==1.*", "leaf!=1.3.post1", "leaf>=1.0.0rc1",
+            "leaf ; python_version >= \'3.10\' and sys_platform == \'linux\'",
+            "leaf ; (extra == \'x\' or \'arm\' in platform_machine) and python_full_version < \'4\'",
+        ]
+        manifest = PYPROJECT.replace('["leaf"]', "[%s]" % ", ".join('"%s"' % e for e in entries))
+        manifest += '[dependency-groups]\nall = ["leaf", {include-group = "dev"}]\ndev = []\n[tool.uv.sources]\nleaf = { index = "x" }\n'
+        self.assertEqual(self.committed(dict(KINDS["uv"], manifest_text=manifest), {})["status"], "ok")
+
+    def test_uv_refuses_a_source_or_reference_that_is_not_from_an_index(self):
+        sources = [
+            '{ path = "./evil" }', '{ path = "./evil", editable = true }', '{ editable = true }', '{ git = "https://x.invalid/e.git" }',
+            '{ url = "https://x.invalid/e.tar.gz" }', '[{ index = "a", marker = "sys_platform == \'linux\'" }, { path = "./evil" }]',
+            '{ workspace = true, editable = true }', '"./evil"',
+        ]
+        rows = [PYPROJECT + "[tool.uv.sources]\nleaf = %s\n" % source for source in sources]
+        rows += [
+            PYPROJECT.replace('["leaf"]', '["leaf @ file:///tmp/leaf"]'),
+            PYPROJECT + '[project.optional-dependencies]\nx = ["e @ https://x.invalid/e.tar.gz"]\n',
+            PYPROJECT + '[dependency-groups]\nx = ["e @ ./e"]\n',
+            PYPROJECT + '[tool.uv]\ndev-dependencies = ["e @ ./e"]\n',
+            PYPROJECT + '[tool.uv]\noverride-dependencies = ["leaf @ ./e"]\n',
+        ]
+        member = PYPROJECT + '[tool.uv.sources]\nleaf = { path = "./evil", editable = true }\n'
+        rows.append((PYPROJECT + '[tool.uv.workspace]\nmembers = ["packages/*"]\n', {"packages/m/pyproject.toml": member}))
+        self.each("uv", rows, "local")
+
+    def test_uv_checks_hidden_members_and_refuses_a_workspace_above(self):
+        member = '[project]\nname = "m"\ndynamic = ["version"]\n'
+        root = PYPROJECT + '[tool.uv.workspace]\nmembers = ["packages/*"]\n'
+        self.exactly(dict(KINDS["uv"], manifest_text=root), {"packages/.hidden/pyproject.toml": member}, "dynamic")
+        for directory in ("svc", "svc/api"):
+            with self.subTest(dir=directory):
+                self.setUp()
+                above = PYPROJECT + '[tool.uv.workspace]\nmembers = ["%s"]\n' % directory
+                self.exactly(dict(KINDS["uv"], dir=directory), {"pyproject.toml": above}, "parent")
+        self.setUp()
+        self.assertEqual(self.committed(dict(KINDS["uv"], dir="svc"), {"pyproject.toml": PYPROJECT})["status"], "ok")
+
+    def test_uv_refuses_member_patterns_it_cannot_follow(self):
+        rows = [PYPROJECT + "[tool.uv.workspace]\nmembers = %s\n" % m for m in ('["pa[ck]ages/*"]', '["{a,b}"]', '["a\\\\b"]', '"packages/*"', "[1]")]
+        self.each("uv", rows, "members")
+
+    def test_a_manifest_that_does_not_parse_or_is_too_large_is_refused(self):
+        for kind, name in (("uv", "pyproject.toml"), ("poetry", "pyproject.toml"), ("pipenv", "Pipfile")):
+            for text in ("= broken\n", "# " + "x" * 2000000 + "\n"):
+                with self.subTest(row=kind, size=len(text)):
+                    self.setUp()
+                    self.exactly(dict(KINDS[kind], manifest_text=text), {}, "unread")
+        self.setUp()
+        self.exactly(dict(KINDS["uv"], dir="svc"), {"pyproject.toml": "= broken\n"}, "unread")
+
+    def test_poetry_refuses_what_is_not_a_plain_requirement(self):
+        self.each("poetry", [
+            PYPROJECT.replace('["leaf"]', '["leaf", "./evil"]'),
+            PYPROJECT.replace('["leaf"]', '["-e ./evil"]'),
+            PYPROJECT + '[project.optional-dependencies]\nx = ["./evil"]\n',
+            PYPROJECT + '[dependency-groups]\ndev = ["../evil"]\n',
+            PYPROJECT + '[tool.poetry.dependencies]\n"./evil" = "*"\n',
+        ], "plain")
+
+    def test_poetry_takes_its_own_tables(self):
+        manifest = PYPROJECT + '[dependency-groups]\ndev = ["devtool>=1"]\n[tool.poetry.dependencies]\npython = "^3.10"\nleaf = { version = "^1", source = "x" }\n'
+        fx = dict(KINDS["poetry"], manifest_text=manifest)
+        self.assertEqual(self.committed(fx, {})["status"], "ok")
+
+    def pipfile(self, line, section="packages"):
+        return PIPFILE.replace("[%s]\n" % section, "[%s]\n%s\n" % (section, line))
+
+    def test_pipenv_refuses_a_direct_reference_wherever_it_is_written(self):
+        self.each("pipenv", [
+            self.pipfile('"evil @ file:///work/repo/evil" = "*"'),
+            self.pipfile('"-e ./evil" = "*"'),
+            self.pipfile('"./evil" = "*"', "dev-packages"),
+            self.pipfile('"https://x.invalid/e.tar.gz" = "*"'),
+            self.pipfile('evil = "@ file:///work/repo/evil"'),
+            self.pipfile('evil = "-e ./evil"'),
+            self.pipfile('evil = {version = "@ https://x.invalid/e.tar.gz"}'),
+            PIPFILE + '[tools]\n"evil @ file:///work/repo/evil" = "*"\n',
+        ] + [self.pipfile('evil = {%s = "x"}' % key) for key in ("path", "file", "git", "hg", "svn", "ref", "editable", "subdirectory")], "local")
+
+    def test_pipenv_refuses_what_is_not_a_plain_entry(self):
+        self.each("pipenv", [
+            self.pipfile('evil = "==1.0\\n-e ./evil"'),
+            self.pipfile('evil = "latest"'),
+            self.pipfile('evil = 1'),
+            self.pipfile('"a b" = "*"'),
+            self.pipfile('evil = {version = "*", hashes = ["x"]}'),
+            self.pipfile('evil = {version = "*", markers = "x\\n-e ./evil"}'),
+            self.pipfile('evil = {version = "*", sys_platform = "== \'linux\'\\n-e ./evil"}'),
+            self.pipfile('evil = {version = "*", extras = ["a] @ ./evil"]}'),
+            self.pipfile('evil = {version = "*", index = "a b"}'),
+            self.pipfile('evil = {version = ["==1"]}'),
+            'x = 1\n' + PIPFILE,
+        ], "plain")
+
+    def test_pipenv_takes_the_ordinary_entries(self):
+        lines = [
+            'a = ">=1.0,<2"', 'b = {version = "==1.*", extras = ["x"], markers = "python_version >= \'3.10\'", index = "pypi"}',
+            'c = {version = "*", sys_platform = "== \'linux\'", python_version = ">= \'3.10\'"}', 'd = {extras = ["x"]}',
+        ]
+        fx = dict(KINDS["pipenv"], manifest_text=self.pipfile("\n".join(lines)) + '[scripts]\nx = "echo @"\n[pipenv]\nallow_prereleases = true\n')
         self.assertEqual(self.committed(fx, {})["status"], "ok")
 
     def test_poetry_refuses_a_dependency_it_may_build(self):

@@ -601,6 +601,15 @@ class OutcomeTest(LockfileCase):
         self.assertFailed(report, "the command failed (exit 1)")
         self.assertIn("E404: boom", report["excerpt"])
 
+    def test_the_hint_of_a_tool_that_exits_non_zero_comes_before_its_log(self):
+        platform, report = self.run_mode("fail", row="mix")
+        head = "the command failed (exit 1); the version constraint in mix.exs may not allow it: "
+        self.assertTrue(report["excerpt"].startswith(head), report["excerpt"][:300])
+        self.assertIn("E404: boom", report["excerpt"][len(head):])
+        self.setUp()
+        platform, report = self.run_mode("fail")
+        self.assertTrue(report["excerpt"].startswith("the command failed (exit 1): "), report["excerpt"][:300])
+
     def test_a_tool_the_image_does_not_have_is_said_so(self):
         platform, report = self.run_mode("missing")
         self.assertFailed(report, "not installed in this image")
