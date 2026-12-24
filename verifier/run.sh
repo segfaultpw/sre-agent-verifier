@@ -1842,9 +1842,9 @@ scan_main() {
 # of a run is.
 #
 # The kinds of version 6 (uv, Poetry, Pipenv, Cargo, Bundler) are a list of steps: a command, or the
-# manifest written or put back. Bundler evaluates the Gemfile and Poetry may build the version it was
-# asked for; what else any of these tools would run or build from the repository is refused before
-# it starts (see "Lockfile mode" in verifier/contract.md). Their manifest is never returned.
+# manifest written or put back. Bundler evaluates the Gemfile and gemspecs, and Poetry can build a
+# source distribution it has to read; what else these tools were found to run or build from the
+# repository is refused before they start (see "Lockfile mode" in verifier/contract.md). Their manifest is never returned.
 #
 # What is trusted afterwards: nothing the tool could have written. The runner reads the two files
 # as the unprivileged user (a link or anything that is not a plain file inside the tree is
@@ -2048,12 +2048,35 @@ lockfile_check_updates() {
 LF_PYTHON_MIRROR=https://github.com/astral-sh/python-build-standalone/releases/download
 
 # What the Python kinds read of the repository before anything runs, with the image's own Python in
-# isolated mode (nothing of the repository is imported). It prints one of `ok image` (the image's
-# Python will do), `ok X.Y`, or `refuse dynamic|local|python`.
+# isolated mode (nothing of the repository is imported). Where it cannot show that nothing of the
+# repository would be built, it refuses. It prints one of `ok image` (the image's Python will do),
+# `ok X.Y`, or `refuse dynamic|static|local|plain|parent|members|python`.
 LF_PY_PREFLIGHT='
 import glob, json, os, re, sys, tomllib
 
 tool, base = sys.argv[1], sys.argv[2]
+
+MANIFEST_BYTES = 2000000
+LOCK_BYTES = 16000000
+NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]{0,200}[A-Za-z0-9])?"
+NUMBER = r"[0-9]{1,12}"
+RELEASE = NUMBER + r"(?:\." + NUMBER + r"){0,9}"
+SUFFIX = r"(?:[._-]?(?:alpha|beta|preview|pre|rc|a|b|c)[._-]?[0-9]{0,9})?(?:[._-]?post[._-]?[0-9]{0,9})?(?:[._-]?dev[._-]?[0-9]{0,9})?"
+LOCAL = r"(?:\+[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+){0,9})?"
+CLAUSE = "(?:" + "|".join((
+    r"(?:==|!=)[ \t]*" + RELEASE + r"(?:\.\*|" + SUFFIX + LOCAL + ")",
+    r"(?:<=|>=|<|>)[ \t]*" + RELEASE + SUFFIX,
+    r"~=[ \t]*" + NUMBER + r"(?:\." + NUMBER + r"){1,9}" + SUFFIX,
+)) + ")"
+SPECIFIERS = CLAUSE + r"(?:[ \t]*,[ \t]*" + CLAUSE + r"){0,19}"
+EXTRAS = r"\[[ \t]*" + NAME + r"(?:[ \t]*,[ \t]*" + NAME + r"){0,19}[ \t]*\]"
+HEAD = r"[ \t]*" + NAME + r"[ \t]*(?:" + EXTRAS + r")?[ \t]*(?:\([ \t]*" + SPECIFIERS + r"[ \t]*\)|" + SPECIFIERS + r")?[ \t]*"
+TOKEN = r"[ \t]*(\(|\)|\x27[^\x27\x22\\\x00-\x1f]*\x27|\x22[^\x27\x22\\\x00-\x1f]*\x22|==|!=|<=|>=|~=|<|>|[A-Za-z_]+)"
+VERSION_MARKERS = ("python_version", "python_full_version", "implementation_version")
+TEXT_MARKERS = ("os_name", "sys_platform", "platform_release", "platform_system", "platform_version",
+                "platform_machine", "platform_python_implementation", "implementation_name", "extra")
+PIPFILE_KEYS = {"version", "extras", "markers", "index"} | (set(VERSION_MARKERS + TEXT_MARKERS) - {"extra"})
+LOCAL_KEYS = {"path", "file", "git", "hg", "svn", "bzr", "url", "ref", "editable", "subdirectory"}
 
 
 def say(line):
@@ -2061,9 +2084,22 @@ def say(line):
     sys.exit(0)
 
 
-def load(name, directory=base):
-    with open(os.path.join(directory, name), "rb") as handle:
-        return tomllib.load(handle)
+def refuse(code):
+    say("refuse " + code)
+
+
+def read(path, limit):
+    if not os.path.isfile(path):
+        raise ValueError("not a file")
+    with open(path, "rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("too large")
+    return data.decode("utf-8")
+
+
+def load(name, directory=base, limit=MANIFEST_BYTES):
+    return tomllib.loads(read(os.path.join(directory, name), limit))
 
 
 def table(value, *keys):
@@ -2074,7 +2110,7 @@ def table(value, *keys):
 
 def version(value):
     if re.fullmatch(r"3\.[0-9]{1,2}", value) is None:
-        say("refuse python")
+        refuse("python")
     say("ok " + value)
 
 
@@ -2098,28 +2134,156 @@ def satisfied(spec):
     return True
 
 
+# A marker of PEP 508, strictly: each comparison is one variable and one quoted string.
+def marker(text):
+    tokens, position = [], 0
+    text = text.strip(" \t")
+    while position < len(text):
+        found = re.compile(TOKEN).match(text, position)
+        if found is None or len(tokens) > 100:
+            return False
+        tokens.append(found.group(1))
+        position = found.end()
+
+    def take():
+        return tokens.pop(0) if tokens else ""
+
+    def either(depth):
+        while True:
+            if not term(depth):
+                return False
+            if not tokens or tokens[0] not in ("and", "or"):
+                return True
+            take()
+
+    def term(depth):
+        if tokens and tokens[0] == "(":
+            take()
+            return depth < 8 and either(depth + 1) and take() == ")"
+        left, op = take(), take()
+        if op == "not":
+            op = "not " + take()
+        right = take()
+        quoted = [value[:1] in ("\x27", "\x22") for value in (left, right)]
+        if sum(quoted) != 1:
+            return False
+        name, value = (right, left[1:-1]) if quoted[0] else (left, right[1:-1])
+        if op in ("in", "not in"):
+            return name in VERSION_MARKERS + TEXT_MARKERS
+        if name in TEXT_MARKERS:
+            return op in ("==", "!=")
+        if name not in VERSION_MARKERS:
+            return False
+        value = op + value
+        return re.fullmatch(CLAUSE, value) is not None
+
+    return either(0) and not tokens
+
+
+# A plain requirement: a name, extras, version specifiers and a marker. No URL, path or option.
+def requirement(value):
+    if not isinstance(value, str) or len(value) > 500:
+        return False
+    head, semicolon, rest = value.partition(";")
+    return re.fullmatch(HEAD, head) is not None and (not semicolon or marker(rest))
+
+
+def direct(value):
+    return isinstance(value, str) and ("@" in value.partition(";")[0] or "://" in value.partition(";")[0])
+
+
+def requirements(value):
+    if not isinstance(value, list):
+        refuse("static")
+    for entry in value:
+        if direct(entry):
+            refuse("local")
+        if not requirement(entry):
+            refuse("static" if tool == "uv" else "plain")
+
+
+def named(value):
+    if not isinstance(value, dict):
+        refuse("static")
+    for key, entry in value.items():
+        if re.fullmatch(NAME, key) is None:
+            refuse("static" if tool == "uv" else "plain")
+        yield entry
+
+
+def groups(manifest):
+    for entry in named(manifest.get("dependency-groups", {})):
+        if not isinstance(entry, list):
+            refuse("static" if tool == "uv" else "plain")
+        requirements([item for item in entry if not (isinstance(item, dict) and set(item) == {"include-group"})])
+
+
 def names_somewhere(spec, keys):
     if isinstance(spec, list):
         return any(names_somewhere(entry, keys) for entry in spec)
     return isinstance(spec, dict) and bool(keys & set(spec))
 
 
+# uv builds a project whose name, version or dependencies it cannot read as they stand, whatever
+# --no-build says, and builds what an editable or workspace source names. So every project it may
+# read has to state them plainly, and no source may name a directory, file or repository.
+def project(manifest):
+    stated = manifest.get("project")
+    if not isinstance(stated, dict):
+        refuse("static")
+    dynamic = stated.get("dynamic", [])
+    if not isinstance(dynamic, list) or {"version", "dependencies", "optional-dependencies"} & {x for x in dynamic if isinstance(x, str)}:
+        refuse("dynamic")
+    uv = table(manifest, "tool", "uv")
+    sources = uv.get("sources", {})
+    if not isinstance(sources, dict):
+        refuse("local")
+    for source in sources.values():
+        for entry in source if isinstance(source, list) else [source]:
+            if not isinstance(entry, dict) or set(entry) - {"index", "workspace", "marker", "extra", "group"}:
+                refuse("local")
+    for key in ("dev-dependencies", "constraint-dependencies", "override-dependencies"):
+        requirements(uv.get(key, []))
+    groups(manifest)
+    for entry in named(stated.get("optional-dependencies", {})):
+        requirements(entry)
+    if "dependencies" in stated:
+        requirements(stated["dependencies"])
+    tools = manifest.get("tool", {})
+    if dynamic or "poetry" in tools or "dependencies" not in stated:
+        refuse("static")
+    if not isinstance(stated.get("name"), str) or re.fullmatch(NAME, stated["name"]) is None:
+        refuse("static")
+    if not isinstance(stated.get("version"), str) or re.fullmatch(r"v?(?:" + NUMBER + "!)?" + RELEASE + SUFFIX + LOCAL, stated["version"]) is None:
+        refuse("static")
+
+
 if tool == "uv":
-    # uv builds the project and its workspace members to read a version or dependencies they compute,
-    # whatever --no-build says: that would run their build backend.
     manifest = load("pyproject.toml")
-    workspace = table(manifest, "tool", "uv", "workspace")
-
-    def expand(key):
-        patterns = workspace.get(key) or []
-        return {os.path.normpath(path) for pattern in patterns for path in glob.glob(os.path.join(glob.escape(base), pattern), recursive=True)}
-
-    for directory in [base] + sorted(expand("members") - expand("exclude")):
-        if not os.path.isfile(os.path.join(directory, "pyproject.toml")):
-            continue
-        dynamic = table(load("pyproject.toml", directory), "project").get("dynamic", [])
-        if not isinstance(dynamic, list) or {"version", "dependencies", "optional-dependencies"} & {x for x in dynamic if isinstance(x, str)}:
-            say("refuse dynamic")
+    # uv looks upwards for a workspace that takes this directory in, and reads all of it.
+    above = os.path.normpath(base)
+    while above != ".":
+        above = os.path.dirname(above) or "."
+        path = os.path.join(above, "pyproject.toml")
+        if os.path.lexists(path) and "workspace" in table(load("pyproject.toml", above), "tool", "uv"):
+            refuse("parent")
+    project(manifest)
+    uv = table(manifest, "tool", "uv")
+    if "workspace" in uv:
+        # Every directory a member pattern matches is checked, hidden ones too; `exclude` is not
+        # applied, because uv matches it as patterns and not as paths.
+        patterns = table(uv, "workspace").get("members", [])
+        if not isinstance(uv["workspace"], dict) or not isinstance(patterns, list):
+            refuse("members")
+        found = set()
+        for pattern in patterns:
+            if not isinstance(pattern, str) or re.fullmatch(r"[A-Za-z0-9._@+~/*?-]+", pattern) is None:
+                refuse("members")
+            matched = glob.glob(os.path.join(glob.escape(base), os.path.normpath(pattern)), recursive=True, include_hidden=True)
+            found.update(os.path.normpath(path) for path in matched)
+        for directory in sorted(found - {os.path.normpath(base)}):
+            if os.path.lexists(os.path.join(directory, "pyproject.toml")):
+                project(load("pyproject.toml", directory))
     with open(os.path.join(base, "uv.lock"), "rb") as handle:
         head = handle.read(4096).decode("utf-8", "replace")
     found = re.search(r"(?m)^requires-python = \"([^\"]*)\"", head)
@@ -2134,31 +2298,64 @@ if tool == "uv":
 
 if tool == "poetry":
     manifest = load("pyproject.toml")
-    groups = [table(manifest, "project", "optional-dependencies"), table(manifest, "dependency-groups")]
-    strings = [table(manifest, "project").get("dependencies")] + [value for group in groups for value in group.values()]
-    for entry in (item for value in strings if isinstance(value, list) for item in value):
-        if isinstance(entry, str) and re.match(r"\s*[A-Za-z0-9][A-Za-z0-9._-]*\s*(\[[^\]]*\])?\s*@", entry):
-            say("refuse local")
+    requirements(table(manifest, "project").get("dependencies", []))
+    for entry in named(table(manifest, "project").get("optional-dependencies", {})):
+        requirements(entry)
+    groups(manifest)
     poetry = table(manifest, "tool", "poetry")
     tables = [table(poetry, "dependencies"), table(poetry, "dev-dependencies")]
     tables += [table(group, "dependencies") for group in table(poetry, "group").values()]
-    if any(names_somewhere(spec, {"path", "file", "git", "url"}) for entry in tables for spec in entry.values()):
-        say("refuse local")
-    asked = table(load("poetry.lock"), "metadata").get("python-versions")
+    for entry in tables:
+        for spec in named(entry):
+            if names_somewhere(spec, {"path", "file", "git", "url"}):
+                refuse("local")
+    asked = table(load("poetry.lock", limit=LOCK_BYTES), "metadata").get("python-versions")
     found = re.search(r"[0-9]+\.[0-9]+", asked) if isinstance(asked, str) else None
     if found is None:
         say("ok image")
     version(found.group(0))
 
 if tool == "pipenv":
-    # PIP_ONLY_BINARY does not stop pipenv building a package named by a directory, a file or a repository.
-    for name, entry in load("Pipfile").items():
-        if name in ("source", "requires", "scripts", "pipenv") or not isinstance(entry, dict):
+    # PIP_ONLY_BINARY does not stop pipenv building a package named by a directory, a file or a
+    # repository, and it takes one from a key or a value as well as from a `path`. So each entry of
+    # each category has to be shown to be a plain name with plain specifiers.
+    def plain(value):
+        if isinstance(value, str):
+            if "@" in value or "://" in value or value.startswith("-"):
+                refuse("local")
+            if value != "*" and re.fullmatch(r"[ \t]*" + SPECIFIERS + r"[ \t]*", value) is None:
+                refuse("plain")
+        else:
+            refuse("plain")
+
+    for category, entries in load("Pipfile").items():
+        if category in ("source", "requires", "scripts", "pipenv"):
             continue
-        if any(names_somewhere(spec, {"path", "file", "git", "hg", "svn", "bzr"}) for spec in entry.values()):
-            say("refuse local")
-    with open(os.path.join(base, "Pipfile.lock"), "rb") as handle:
-        requires = table(json.load(handle), "_meta", "requires")
+        if not isinstance(entries, dict):
+            refuse("plain")
+        for name, spec in entries.items():
+            if re.fullmatch(NAME, name) is None:
+                refuse("local" if re.search(r"[@/\\]|^-|^\.", name) else "plain")
+            if not isinstance(spec, dict):
+                plain(spec)
+                continue
+            if LOCAL_KEYS & set(spec):
+                refuse("local")
+            for key, value in spec.items():
+                if key not in PIPFILE_KEYS:
+                    refuse("plain")
+                if key == "version":
+                    plain(value)
+                    continue
+                for item in value if isinstance(value, list) else [value]:
+                    if not isinstance(item, str):
+                        refuse("plain")
+                    if key in ("extras", "index"):
+                        if re.fullmatch(NAME, item) is None:
+                            refuse("plain")
+                    elif not marker(item if key == "markers" else key + " " + item):
+                        refuse("plain")
+    requires = table(json.loads(read(os.path.join(base, "Pipfile.lock"), LOCK_BYTES)), "_meta", "requires")
     asked = requires.get("python_version")
     if asked is None:
         full = requires.get("python_full_version")
@@ -2186,7 +2383,11 @@ lockfile_preflight() {
     refuse)
       case "$value" in
         dynamic) LF_WHY="a project in this repository computes its version or dependencies when it is built, and reading it would run its code, so nothing was run" ;;
+        static) LF_WHY="a project in this repository does not state its name, version and dependencies plainly, so reading it could run its code, and nothing was run" ;;
         local) LF_WHY="a dependency of this project is a directory, file or repository that would be built, which runs its code, so nothing was run" ;;
+        plain) LF_WHY="a dependency of this project is not written as a plain package name and version, so nothing was run" ;;
+        parent) LF_WHY="a directory above the lockfile is a uv workspace, which would read projects this runner has not checked, so nothing was run" ;;
+        members) LF_WHY="the uv workspace members are written in a way this runner does not follow, so nothing was run" ;;
         *) LF_WHY="the Python version this project asks for is not one this runner uses, so nothing was run" ;;
       esac
       return 1
@@ -2412,7 +2613,8 @@ lockfile_command_python() {
       LF_SECTIONS+=("$sections")
     done
   fi
-  lockfile_step "${outside[@]}" "$uv" venv --seed --python "$python" "$SANDBOX_HOME/lockenv"
+  # No --seed: it would fetch whatever pip is newest at run time, and neither tool needs one there.
+  lockfile_step "${outside[@]}" "$uv" venv --python "$python" "$SANDBOX_HOME/lockenv"
   if [ "$LF_TOOL" = poetry ]; then
     lockfile_step "${run[@]}" "$poetry" add --lock --no-interaction --no-plugins -- "${specs[@]}"
     LF_STEPS+=(restore-manifest)
@@ -2820,6 +3022,18 @@ lockfile_constraint_hint() {
 
 LOCKFILE_RESTORE_SENTENCE="the manifest could not be put back, so the result was not used"
 
+# A command that ran and failed. The platform shows the start of this text, so the hint comes before
+# the log, and the log is cut (to its tail) to what is left: the report keeps the tail of a longer
+# text, which would cut the start off.
+lockfile_command_failed() {
+  local head output room
+  head="the command failed (exit $LAST_RC)$(lockfile_constraint_hint): "
+  output=$(lockfile_clean "$LAST_EXCERPT")
+  room=$((LOCKFILE_EXCERPT_CHARS - ${#head}))
+  if [ "${#output}" -gt "$room" ]; then output=${output: -$room}; fi
+  lockfile_failed "$head$output"
+}
+
 # lockfile_run_steps: the list, in order, until a command fails. What the list would have put back
 # after a command that failed is put back all the same.
 lockfile_run_steps() {
@@ -2845,7 +3059,7 @@ lockfile_run_steps() {
 }
 
 lockfile_main() {
-  local result_url wall_clock rows rc i name path after entry xy bad="" count verified section hint
+  local result_url wall_clock rows rc i name path after entry xy bad="" count verified section
   local lock_changed=no manifest_changed=no
   json_string "$BOOTSTRAP_FILE" '.result_url'
   result_url=$REPLY
@@ -2934,11 +3148,7 @@ lockfile_main() {
       ;;
   esac
   if [ "$LAST_RC" = 127 ]; then lockfile_failed "the package manager is not installed in this image, so nothing was changed"; fi
-  if [ "$LAST_RC" != 0 ]; then
-    hint=""
-    if lockfile_keeps_manifest; then hint=$(lockfile_constraint_hint); fi
-    lockfile_failed "the command failed (exit $LAST_RC): $LAST_EXCERPT$hint"
-  fi
+  if [ "$LAST_RC" != 0 ]; then lockfile_command_failed; fi
 
   # No other tracked file may differ from the commit. The index is rebuilt from the pinned commit
   # first, so a flag the tool set on a path (assume-unchanged, skip-worktree) hides nothing.
@@ -2985,7 +3195,6 @@ lockfile_main() {
 
   if lockfile_keeps_manifest; then
     if ! cmp -s "$OUT/manifest-before" "$OUT/manifest-after"; then lockfile_failed "$LOCKFILE_RESTORE_SENTENCE"; fi
-    if ! lockfile_restore_parts; then lockfile_failed "the lockfile the command left could not be read for the check"; fi
   fi
 
   # Every package asked for must be in the lockfile at the version asked for, whatever the tool said.
@@ -3015,6 +3224,9 @@ lockfile_main() {
       done
     fi
   done
+
+  # Only now, so that nothing of the old lockfile can answer for what the tool wrote.
+  if ! lockfile_restore_parts; then lockfile_failed "the lockfile the command left could not be read for the check"; fi
 
   # What changed is judged on the bytes, and only a file that changed is sent.
   if ! cmp -s "$OUT/lock-before" "$OUT/lock-after"; then lock_changed=yes; fi
