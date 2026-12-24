@@ -21,6 +21,8 @@ One per runtime, multi-arch (`amd64` and `arm64`):
 | Go | `ghcr.io/segfaultpw/sre-agent-verifier-go` |
 | Java | `ghcr.io/segfaultpw/sre-agent-verifier-java` |
 | PHP | `ghcr.io/segfaultpw/sre-agent-verifier-php` |
+| Rust (lockfile runs only) | `ghcr.io/segfaultpw/sre-agent-verifier-rust` |
+| Ruby (lockfile runs only) | `ghcr.io/segfaultpw/sre-agent-verifier-ruby` |
 
 Pin an image by digest, never by tag. SRE Agent tells you which digests it accepts and,
 when one is retired, which one to move to.
@@ -66,6 +68,12 @@ with only the registries of its runtime reachable, and the runner returns the lo
 (only what changed, never more than those two files, and nothing at all when any other tracked file
 changed). The result is checked against the lockfile itself, not the tool's exit status.
 
+Runner version 6 adds uv, Poetry and Pipenv (in the Python image) and Cargo and Bundler (in two new images,
+`rust` and `ruby`, which serve lockfile runs only). For these five only the lockfile is returned, the
+manifest is put back and checked, and what a tool would run or build from your repository is refused before
+it starts, except that Bundler evaluates your `Gemfile` and Poetry may build the version it was asked for
+(see "The kinds of version 6" in the contract).
+
 The runner is root and a repository's commands are not, so it never executes anything those
 commands could have written: everything it runs as root is looked up on one fixed `PATH`, set
 before its first command and never taken from the image, and it refuses to start (exit `2`)
@@ -108,7 +116,8 @@ platform and a local proxy, in `tests/test_session.py` and `tests/test_session_n
 and that the runner never executes a program the repository could have planted
 (`tests/test_root_path.py`), and scan mode (`tests/test_scan.py`), lockfile mode
 (`tests/test_lockfile.py` against a stand-in for each package manager, `tests/test_lockfile_real_tools.py`
-against the real npm, Yarn 1, pnpm and Go on a local registry, when the host has them, and
+against the real npm, Yarn 1, pnpm, Go, uv, Poetry, Pipenv, Cargo and Bundler on a local registry, when the
+host has them, `tests/test_lockfile_kinds.py` for the kinds of version 6 against stand-ins, and
 `tests/test_bootstrap_proxy_user.py` for the proxy user derived from each kind of bootstrap URL), the
 semgrep install (`tests/test_semgrep.py`) and the copy of the platform's shared rule fixtures
 (`tests/test_sync_fixtures.py`).

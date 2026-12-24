@@ -25,7 +25,7 @@ As a scenario, for session mode: `fake_platform.py --scenario FILE --port PORT -
   validate_result    "lockfile": a result is judged as the platform judges a lockfile result (schema 1, the status
                      words, `ok` with at least one file and the others with none, only the two paths the bootstrap's
                      `lockfile` names, each at most once, non-empty UTF-8 with no NUL, at most 16,000,000 bytes, a
-                     `runner` that is the number 5) and refused 422 when it is not; a declared length over
+                     `runner` that is the number 6) and refused 422 when it is not; a declared length over
                      20,000,000 bytes is refused 413 and an encoding that is not gzip is refused 415
   lose_answer        names of PUTs whose first answer is lost after the body was stored: "ready",
                      "setup_done" or "result-<seq>"; the connection is closed without a reply, and
@@ -96,7 +96,7 @@ def lockfile_result_problem(body, lockfile):
     if excerpt is not None and not isinstance(excerpt, str):
         return "malformed"
     runner = body.get("runner")
-    if not isinstance(runner, int) or isinstance(runner, bool) or runner != 5:
+    if not isinstance(runner, int) or isinstance(runner, bool) or runner != 6:
         return "malformed"
     return None
 

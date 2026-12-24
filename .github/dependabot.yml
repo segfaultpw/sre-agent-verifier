@@ -28,6 +28,12 @@ updates:
         update-types:
           - "version-update:semver-major"
           - "version-update:semver-minor"
+      # The Ruby image's Bundler is what the lockfile mode's Bundler steps were checked against, so only
+      # patch and digest updates of the 3.4 line come through here.
+      - dependency-name: ruby
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
       # Odd Node majors are never long-term support and drop tooling the image relies on
       # (Node 25 removed corepack, which the node image enables), so only the even, LTS
       # lines are proposed.

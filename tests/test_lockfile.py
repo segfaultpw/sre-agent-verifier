@@ -30,7 +30,7 @@ class CommandTableTest(LockfileCase):
         self.assertEqual(report["status"], "ok", json.dumps(report)[:1500])
         self.assertEqual(sorted(report), ["excerpt", "files", "runner", "schema", "status"])
         self.assertEqual(report["schema"], 1)
-        self.assertEqual(report["runner"], 5, "the platform's reader takes the number")
+        self.assertEqual(report["runner"], 6, "the platform's reader takes the number")
         changed = [self.path_of(fx, fx["lock"])] + ([self.path_of(fx, fx["manifest"])] if "manifest_after" in fx else [])
         self.assertEqual([f["path"] for f in report["files"]], changed, "only what changed")
         self.assertEqual(self.file_of(report, self.path_of(fx, fx["lock"])), fx["after"])
@@ -50,12 +50,12 @@ class CommandTableTest(LockfileCase):
                 self.setUp()
                 self.check_row(name)
 
-    def test_the_bootstrap_asks_for_runner_5_and_the_result_goes_gzip_to_the_result_url(self):
+    def test_the_bootstrap_asks_for_runner_6_and_the_result_goes_gzip_to_the_result_url(self):
         fx = FIXTURES["npm"]
         self.commit_fixture(fx)
         platform, done = self.run_lockfile(fx)
         self.assertRunnerOk(done)
-        self.assertEqual([e["query"] for e in platform.requests("GET", "/bootstrap")], ["runner=5"])
+        self.assertEqual([e["query"] for e in platform.requests("GET", "/bootstrap")], ["runner=6"])
         (put,) = platform.requests("PUT", "/result")
         self.assertEqual(put["encoding"], "gzip")
         self.assertEqual(put["content_type"], "application/json")
@@ -601,6 +601,15 @@ class OutcomeTest(LockfileCase):
         self.assertFailed(report, "the command failed (exit 1)")
         self.assertIn("E404: boom", report["excerpt"])
 
+    def test_the_hint_of_a_tool_that_exits_non_zero_comes_before_its_log(self):
+        platform, report = self.run_mode("fail", row="mix")
+        head = "the command failed (exit 1); the version constraint in mix.exs may not allow it: "
+        self.assertTrue(report["excerpt"].startswith(head), report["excerpt"][:300])
+        self.assertIn("E404: boom", report["excerpt"][len(head):])
+        self.setUp()
+        platform, report = self.run_mode("fail")
+        self.assertTrue(report["excerpt"].startswith("the command failed (exit 1): "), report["excerpt"][:300])
+
     def test_a_tool_the_image_does_not_have_is_said_so(self):
         platform, report = self.run_mode("missing")
         self.assertFailed(report, "not installed in this image")
@@ -904,26 +913,26 @@ class PlatformContractTest(LockfileCase):
                 self.assertEqual(self.report(platform)["status"], "ok")
                 self.assertEqual(len(platform.requests("PUT", "/result")), 1, "the result is sent once")
 
-    def test_a_failed_and_an_unchanged_result_carry_no_files_and_the_runner_is_the_number_5(self):
+    def test_a_failed_and_an_unchanged_result_carry_no_files_and_the_runner_is_the_number_6(self):
         for mode, status in (("none", "failed"), ("fail", "failed")):
             with self.subTest(mode=mode):
                 self.setUp()
                 platform, done = self.ran(mode=mode)
                 self.assertRunnerOk(done)
                 report = self.report(platform)
-                self.assertEqual((report["status"], report["files"], report["runner"]), (status, [], 5))
+                self.assertEqual((report["status"], report["files"], report["runner"]), (status, [], 6))
         self.setUp()
         fx = FIXTURES["npm"]
         self.commit_fixture(fx, already=True)
         platform, done = self.run_lockfile(fx, mode="none")
         self.assertRunnerOk(done)
         report = self.report(platform)
-        self.assertEqual((report["status"], report["files"], report["runner"]), ("unchanged", [], 5))
+        self.assertEqual((report["status"], report["files"], report["runner"]), ("unchanged", [], 6))
         self.setUp()
         platform, done = self.ran(bootstrap=self.bootstrap(FIXTURES["npm"], lockfile={"updates": [{"name": "--evil", "version": "1.0.0"}]}))
         self.assertRunnerOk(done)
         report = self.report(platform)
-        self.assertEqual((report["status"], report["files"], report["runner"]), ("failed", [], 5))
+        self.assertEqual((report["status"], report["files"], report["runner"]), ("failed", [], 6))
         self.assertIn("runner_error", report)
 
     def test_an_answer_of_409_413_415_or_422_to_the_result_is_final(self):
@@ -1049,7 +1058,7 @@ class OtherModesAreUnchangedTest(LockfileCase):
         platform = self.platform(self.session_scenario([], []))
         done = self.run_runner(platform, path=SESSION_PATH)
         self.assertRunnerOk(done)
-        self.assertEqual([e["query"] for e in platform.requests("GET", "/bootstrap")], ["runner=5"])
+        self.assertEqual([e["query"] for e in platform.requests("GET", "/bootstrap")], ["runner=6"])
 
 
 if __name__ == "__main__":

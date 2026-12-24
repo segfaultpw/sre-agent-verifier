@@ -44,7 +44,7 @@
   ],
   "runner": {
     "runtime": "python",
-    "version": 5
+    "version": 6
   },
   "schema": 1,
   "truncated": false
