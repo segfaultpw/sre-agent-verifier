@@ -21,8 +21,12 @@ runner did. A scan runs none of the repository's commands.
 A runner of version 5 can also serve a **lockfile run**: one container start, one clone of a
 repository at a pinned commit, one package manager command that the runner chooses itself to move named
 packages to named versions in a lockfile, and the lockfile and its manifest reported back (see "Lockfile
-mode (runner version 5)" below). Runs, sessions and scans are unchanged by that: a version 5 runner given
+mode (runner versions 5 and 6)" below). Runs, sessions and scans are unchanged by that: a version 5 runner given
 one of their bootstraps does what a version 4 runner did.
+
+A runner of version 6 adds five lockfile kinds to the lockfile run: uv, Poetry, Pipenv, Cargo and Bundler
+(see "The kinds of version 6"). Everything a version 5 runner was given still works with version 6 and starts
+the same commands.
 
 The platform starts the task, mints the token and URLs, serves the two URLs and judges
 what a result may contain. This file is the other half: what the runner reads, what it
@@ -51,12 +55,13 @@ of the result URL below.
 
 ## The bootstrap response
 
-The runner fetches the bootstrap with the query parameter `runner=5` (its version) added to
+The runner fetches the bootstrap with the query parameter `runner=6` (its version) added to
 the URL, every time. A version 2 platform ignores the parameter. A platform that can serve
 sessions gives a session only to a request that carries `runner=3` or more, one that can
 serve scans gives a scan only to a request that carries `runner=4` or more, and one that can serve
 lockfile runs gives a lockfile run only to a request that carries `runner=5` or more, so a runner
-that does not know what a session, a scan or a lockfile run is is never given one.
+that does not know what a session, a scan or a lockfile run is is never given one. A lockfile run of one of
+the five kinds of version 6 is given only to a request that carries `runner=6` or more.
 
 ```json
 {
@@ -265,7 +270,7 @@ outside its home, `/tmp`, `/var/tmp`, `/dev/shm` and `/dev/mqueue`. Go's `GOPATH
 `runner.version` is the runner's own version, whatever the mode: a run, a session job, a ready report, a
 scan and a lockfile result all carry the version of the runner that wrote them (5 in this release; it was
 3 when sessions were introduced and 4 when scans were). A lockfile result carries it as the bare number
-(`"runner": 5`), the shape the platform's reader takes, not as this object.
+(`"runner": 6`), the shape the platform's reader takes, not as this object.
 
 Status is one of `pass`, `fail`, `error`, `timeout`, `limit`, `skipped`. A step of the
 profile carries its `index` in the run's command list, and **never the command's text**:
@@ -642,7 +647,7 @@ The result:
 * The report holds no URL or token. `runner.version` is the runner's own (see "The result"); scan mode
   has been in the runner since version 4.
 
-## Lockfile mode (runner version 5)
+## Lockfile mode (runner versions 5 and 6)
 
 A lockfile run moves named packages to named versions in one lockfile of one repository, and reports the
 lockfile and the manifest next to it. It exists for a repository whose fixes run on the platform's own
@@ -684,7 +689,8 @@ not match refuses the whole bootstrap (nothing is cleaned, nothing is skipped).
   optional (1,000,000 by default): the one clock and the one output cap of the tool. The clock is one for
   everything the runner does after the clone, the check of the result included (it keeps 30 seconds of it for
   the upload).
-* `lockfile.ecosystem` is the OSV name, `npm`, `Go`, `Hex` or `Packagist` (compared without regard to case).
+* `lockfile.ecosystem` is the OSV name, `npm`, `Go`, `Hex`, `Packagist`, `PyPI`, `crates.io` or `RubyGems`
+  (compared without regard to case).
   `lockfile_path` is relative to the repository, at most 300 characters of `A-Z a-z 0-9 . _ @ + ~ / -`,
   never absolute, never starting with `-`, never with a `..`, `.` or `.git` part, a `//` or a trailing `/`.
   `manifest_path` must be the file the table names for that lockfile **in the same directory**. **Go is keyed by
@@ -699,7 +705,7 @@ not match refuses the whole bootstrap (nothing is cleaned, nothing is skipped).
 
 What the runner does, in this order:
 
-1. The same start as a run (root, the unprivileged `sandbox` user, `runner=5` on the bootstrap request), and
+1. The same start as a run (root, the unprivileged `sandbox` user, `runner=6` on the bootstrap request), and
    the checks above on the bootstrap, on the paths and on every name and version. A refusal is a result
    with status `failed` and a `runner_error` that says what was refused, and the runner exits `0`.
 2. Clones `base_sha` as a run does, hands the tree to the unprivileged user, and `PUT`s `{}` to
@@ -768,6 +774,97 @@ the manifest's range follows (npm and Yarn 1 write it). Yarn 1 has no lockfile-o
 `node_modules/`, which step 6 allows. When a second command exists (npm, Go) it runs only when the first
 passed.
 
+### The kinds of version 6
+
+| Lockfile | Ecosystem | Manifest | Image |
+| --- | --- | --- | --- |
+| `uv.lock` | `PyPI` | `pyproject.toml` | `python` |
+| `poetry.lock` | `PyPI` | `pyproject.toml` | `python` |
+| `Pipfile.lock` | `PyPI` | `Pipfile` | `python` |
+| `Cargo.lock` | `crates.io` | `Cargo.toml` | `rust` |
+| `Gemfile.lock` | `RubyGems` | `Gemfile` | `ruby` |
+
+**The manifest of these five is never returned.** It is read before anything runs, put back where a tool
+rewrote it, and compared at the end: one that differs is a `failed` with "the manifest could not be put
+back, so the result was not used". `files` holds at most the lockfile.
+
+The command of a kind is a **list of steps**, each a command, or the manifest written or put back. A command
+that fails ends the list (what would have been put back still is), and a nonzero exit is reported with the
+same hint as a version that was not reached. Every tool is called by its absolute path:
+`/opt/lock-tools/bin/{uv,poetry,pipenv}`, `/opt/rust/bin/cargo`, `/usr/local/bin/bundle`. `<specs>` is
+`name==version` for each update. `<dir>` is used as above.
+
+| Kind | Steps |
+| --- | --- |
+| uv | when the image's Python does not satisfy `requires-python`, `uv python install X.Y` (started in the unprivileged user's home); then `env UV_PYTHON_DOWNLOADS=never uv lock --no-build --upgrade-package name==version ...` |
+| Poetry | `uv venv --seed --python <python> <home>/lockenv` (started in the home); `poetry add --lock --no-interaction --no-plugins -- <specs>`; `pyproject.toml` put back; `poetry lock --no-interaction --no-plugins` |
+| Pipenv | `uv venv` as for Poetry; `pipenv upgrade <specs>` for the packages in the `default` section of `Pipfile.lock`, `pipenv upgrade --dev <specs>` for those in `develop` (one in both is in both, one in neither is refused); `Pipfile` put back. Then the lock's `_meta` is replaced by the one it had (its hash is of the `Pipfile` as it was) |
+| Cargo | for each update and each locked copy of the crate on the target's breaking line (same major, or for `0.x` the same minor) that is lower than the target, `cargo update --manifest-path <repository>/<dir>/Cargo.toml name@old --precise version`, started in the home and not in the repository |
+| Bundler | `Gemfile` written with the constant snippet below appended; `bundle lock --update <names> --conservative`; `Gemfile` put back; `bundle lock`. Then the lock's `RUBY VERSION` and `BUNDLED WITH` sections are replaced by the ones it had |
+
+The snippet is constant text. Names and versions reach it through the environment variable `LF_PINS`
+(`name=version,name=version`):
+
+```ruby
+pins = ENV.fetch("LF_PINS").split(",").to_h { |pin| pin.split("=", 2) }
+dependencies.reject! { |dependency| pins.key?(dependency.name) }
+pins.each { |name, version| gem name, "= #{version}" }
+```
+
+`<python>` is, for Poetry, the first `X.Y` in the lock's `[metadata] python-versions`; for Pipenv
+`_meta.requires.python_version`, else `python_full_version` cut to `X.Y`; with none (or `*`) the image's own
+`/usr/local/bin/python3`. For uv it is the image's Python when that satisfies `requires-python` (read from
+`uv.lock`, else `pyproject.toml`), else the lower bound `X.Y`. An `X.Y` that is not `3.<one or two digits>`
+is refused with "the Python version this project asks for is not one this runner uses, so nothing was run".
+A `poetry.lock` whose header does not say it was generated by Poetry 2 is refused with "this poetry.lock was
+not written by Poetry 2, so it was left as it is".
+
+The hint of a version that was not reached, and of a tool that exited nonzero:
+
+* uv, Pipenv: `; the version constraint in <manifest> may not allow it, or a package has no wheel`
+* Poetry, Cargo, Bundler: `; the version constraint in <manifest> may not allow it`
+
+A lockfile must name every package at the requested version. For PyPI names are compared as PEP 503 does
+and trailing `.0` parts of a version are ignored (`2.2` is `2.2.0`); a Pipenv package has to be at the version
+in every section it was in. For `Gemfile.lock` only the `GEM` sections count, and a platform suffix is cut.
+
+**The environment**, on top of the image's `step.env` (and winning over it):
+
+| Kind | Variables |
+| --- | --- |
+| uv | `UV_PYTHON_INSTALL_MIRROR=https://github.com/astral-sh/python-build-standalone/releases/download`, `UV_PROJECT_ENVIRONMENT=<home>/uv-env`, `UV_PYTHON=<python>`, `UV_PYTHON_DOWNLOADS=never` (the lock command), `UV_KEYRING_PROVIDER=disabled`, `UV_NO_PROGRESS=1` |
+| Poetry | `UV_PYTHON_INSTALL_MIRROR` as uv, `VIRTUAL_ENV=<home>/lockenv`, `POETRY_KEYRING_ENABLED=false`, `POETRY_NO_INTERACTION=1` |
+| Pipenv | `UV_PYTHON_INSTALL_MIRROR`, `VIRTUAL_ENV`, `PIP_ONLY_BINARY=:all:`, `PIPENV_DONT_LOAD_ENV=1`, `PIPENV_IGNORE_VIRTUALENVS=0`, `PIPENV_YES=1`, `PIPENV_NOSPIN=1` |
+| Cargo | `RUSTC=/opt/rust/bin/rustc`, `RUSTC_WRAPPER=`, `RUSTC_WORKSPACE_WRAPPER=` (and `CARGO_HOME` from the image) |
+| Bundler | `BUNDLE_VERSION=system`, `BUNDLE_APP_CONFIG=<home>/bundle-config`, `BUNDLE_GEMFILE=Gemfile`, `BUNDLE_PLUGINS=false`, `BUNDLE_FROZEN=false`, `BUNDLE_DEPLOYMENT=false`, `LF_PINS` |
+
+The Poetry and Pipenv entry points also set `PYTHONSAFEPATH=1` and `PYTHONNOUSERSITE=1`.
+
+**Which of these can run the repository's code, said plainly.**
+
+* **Bundler evaluates the `Gemfile`**, which is Ruby, and the gemspecs it names. That is the same standing as
+  `mix.exs`: the unprivileged user, no clone token, the `setup` credential only. The repository's
+  `.bundle/config` is not read and `plugin` lines install nothing.
+* **Poetry may build the named version from source** to read its metadata when it has no wheel, which runs
+  that package's build script with the same standing. `--no-plugins` stops `requires-plugins`.
+* Nothing else is meant to. What a tool would otherwise run is closed or refused before it starts, each of
+  these found by running the real tool:
+  * uv runs a committed `.venv/bin/python` and a program named by `.python-version`: it is given its own
+    project environment and a named Python.
+  * uv builds the project and its workspace members to read a version or dependencies they declare
+    `dynamic`, whatever `--no-build` says: such a repository is refused ("a project in this repository
+    computes its version or dependencies when it is built, and reading it would run its code, so nothing
+    was run"). `--no-build` does stop path dependencies.
+  * Poetry and Pipenv build a dependency named by a directory, a file or a repository (`PIP_ONLY_BINARY`
+    does not stop Pipenv): such a project is refused ("a dependency of this project is a directory, file or
+    repository that would be built, which runs its code, so nothing was run").
+  * Pipenv loads a `.env` file, which can set `PYTHONPATH`: it is told not to.
+  * `cargo update` runs a `rustc` or a credential program a `.cargo/config.toml` names (setting `RUSTC` does
+    not stop the second): it is started outside the repository, so no configuration of the repository is
+    read. A repository that needs its own registry configuration therefore fails.
+  * The Python check that decides these refusals only parses TOML and JSON, with the image's Python in
+    isolated mode.
+
 **Patterns.** Checked in the runner, with bash's regular expressions in the C locale, before the clone. No
 pattern admits a leading dash, a colon, a space, a quote, a `$`, a backtick, a backslash, a `..` segment, a
 URL or a path where a name goes, and a value with a control character is refused whatever the ecosystem:
@@ -778,6 +875,9 @@ URL or a path where a name goes, and a value with a control character is refused
 | Go | `^[A-Za-z0-9][A-Za-z0-9-]*([.][A-Za-z0-9-]+)+(/[A-Za-z0-9]([A-Za-z0-9._~-]*[A-Za-z0-9_~-])?)*$` (a dotted first element, as a module path has; no element ends in a dot, and no `..` anywhere, so `example.com/x...` is a package pattern and is refused), at most 214 | `^[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?([+]incompatible)?$` (a single leading `v` is accepted and dropped; the command gets `v<version>`), at most 64 |
 | Mix | `^[a-z][a-z0-9_]*$` | as npm |
 | Composer | `^[a-z0-9]([a-z0-9._-]*[a-z0-9])?/[a-z0-9]([a-z0-9._-]*[a-z0-9])?$` | `^[0-9]+([.][0-9]+){1,3}(-[0-9A-Za-z][0-9A-Za-z.-]*)?([+][0-9A-Za-z][0-9A-Za-z.-]*)?$` (two to four numbers, as Composer versions have), at most 64 |
+| uv, Poetry, Pipenv | `^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$`, at most 214; two spellings of one name are one name | `^[0-9]+([.][0-9]+){0,4}([.]post[0-9]+)?$`, at most 64 |
+| Cargo | `^[A-Za-z][A-Za-z0-9_-]*$`, at most 214 | as npm |
+| Bundler | `^[A-Za-z0-9][A-Za-z0-9._-]*$`, at most 214 | `^[0-9]+([.][0-9]+){0,5}$`, at most 64 |
 
 **Scripts are off, by flag and by environment.** Beside the flags above, every tool is given, after the image's
 own `step.env` lines (so they win), `npm_config_ignore_scripts=true` for npm, Yarn and pnpm,
@@ -792,7 +892,7 @@ Yarn 1 in the repository are not run) and `YARN_ENABLE_IMMUTABLE_INSTALLS=false`
 `COMPOSER_NO_AUDIT=1` for Composer. An environment variable outranks a project's own `.npmrc` or
 `.yarnrc.yml`.
 
-**Which of these tools can still run the repository's code, said plainly.** Mix and Composer read the
+**Which of the version 5 tools can still run the repository's code, said plainly.** Mix and Composer read the
 repository's `mix.exs` and `composer.json`, which is the repository's own code; Yarn Berry loads the
 `plugins:` its `.yarnrc.yml` lists, which are repository JavaScript, and `YARN_IGNORE_PATH` covers `yarnPath`
 only; a `package.json` can name the package manager Corepack fetches. The pins above close what could be
@@ -812,7 +912,7 @@ The result, `PUT` once to `result_url` as `Content-Type: application/json` with 
   "status": "ok",
   "files": [{"path": "web/package-lock.json", "content_base64": "..."}],
   "excerpt": "the tail of the tool's output",
-  "runner": 5,
+  "runner": 6,
   "runner_error": "only when the runner could not do it"
 }
 ```
@@ -843,7 +943,7 @@ exactly one of the two paths the bootstrap named, each at most once.
   it, which is how a refusal made before anything is cloned is reported. The answers to it: 200 recorded; 404 a URL that is not the run's; 409 the URL was
   used, the run ended, was paused or excluded, or the message of the end of the clone was not received; 410 the
   URL expired; 413 over the size; 415 an encoding other than gzip or plain JSON; 422 not the shape above (the
-  run ends on any 413, 415 or 422); 426 a runner older than 5. 409, 413, 415 and 422 are final for the runner.
+  run ends on any 413, 415 or 422); 426 a runner older than 5 (6 for the five kinds of version 6). 409, 413, 415 and 422 are final for the runner.
 * The result holds no token and no URL. `runner` is the runner's own version.
 
 ## Running it in your own account
@@ -940,7 +1040,14 @@ image: `pip freeze` still prints `pip==X` and `pip-compile` and `pip-sync` still
 rebuilt pip also replaces the wheel `python -m venv` seeds from (`ensurepip`'s bundled
 wheel), so such a venv carries the fixed libraries too, while virtualenv, tox and uv do not
 use that wheel.
-Every image also carries **semgrep**, the tool the scan mode runs and a profile's `analysis`
+The `rust` and `ruby` images serve lockfile runs only and carry no semgrep. `rust` holds `cargo`, `rustc`
+and rustc's libraries under `/opt/rust`, copied from a pinned `rust` image (no rustup, whose `cargo` proxy
+reads a repository's `rust-toolchain` file and downloads what it names). `ruby` is the official `ruby:3.4`
+slim image and its Bundler. The `python` image also carries **uv, Poetry and Pipenv** under
+`/opt/lock-tools`, off the `PATH`, so a repository's own `poetry` in a verification is never shadowed
+(`images/python/install-lock-tools.sh`, hash-locked; "Bumping the lockfile tools" below).
+
+Every other image also carries **semgrep**, the tool the scan mode runs and a profile's `analysis`
 commands can use (`images/*/Dockerfile` runs `semgrep/install-semgrep.sh`, with the release and
 the standalone Python written in each Dockerfile). Nothing is resolved or trusted by name at build time: the interpreter is
 python-build-standalone's CPython 3.13 for glibc Linux, checked against the sha256 in
@@ -995,7 +1102,10 @@ image, as root with the real uid separation; `tests/test_lockfile.py` drives the
 for each package manager (the exact argument vector of every row of the table, the pattern of every name and
 version, what the tool is and is not given, the tree check, the version check, the bounds, the result), and
 `tests/test_lockfile_real_tools.py` runs the real npm, Yarn 1, pnpm and Go against a local registry or module
-proxy when the host has them. Mix, Composer and Yarn Berry are tested with the stand-in only.
+proxy when the host has them. Mix, Composer and Yarn Berry are tested with the stand-in only. The kinds of version 6 are driven against
+stand-ins in `tests/test_lockfile_kinds.py` and against the real tools and local registries in
+`tests/test_lockfile_real_tools.py` when the host has them; `verifier/test/contract.sh` starts each of them
+inside its image with a proxy that leads nowhere.
 
 ### Bumping semgrep, or the Python it runs on
 
@@ -1133,6 +1243,20 @@ The exception is removed when an npm release bundles node-tar 8 (or a 7.x that f
 document and the `node` case of `check-vex.sh`, and raise the `--min tar@` floor of the node
 Dockerfile. If the exception is still needed after its date, renew it by changing the date in
 `check-vex.sh` and in the document's text together, and say why in the commit.
+
+### Bumping the lockfile tools
+
+The three `images/python/lock-tools-{uv,poetry,pipenv}.lock` files pin uv, Poetry, Pipenv and everything they
+need, each release file by sha256. To move one, resolve it again for the image's Python and both
+architectures and replace the lines below the header comment:
+
+```bash
+echo 'poetry==<version>' | uv pip compile - --generate-hashes --universal --python-version 3.14 --no-header --no-annotate
+```
+
+Then run `tests/test_lockfile_real_tools.py` with that release on the `PATH` (each tool's behaviour is what
+the refusals above were written from) and `verifier/test/contract.sh python`. The `rust` and `ruby` tools
+move with their base images.
 
 ### Bumping pip or Python in the python image
 
