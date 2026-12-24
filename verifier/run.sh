@@ -52,6 +52,10 @@ hash -r
 # the repository shapes. The same test-only exception as above puts stand-ins in front of those paths.
 LF_TOOL_ROOT=""
 if [ "$EUID" -ne 0 ] && [ "${VERIFIER_ALLOW_UNPRIVILEGED:-0}" = 1 ] && [ -n "${VERIFIER_TEST_TOOL_ROOT:-}" ]; then LF_TOOL_ROOT=$VERIFIER_TEST_TOOL_ROOT; fi
+# Pipenv is run against PyPI alone. The same test-only exception lets the tests of the unprivileged runner
+# name their loopback index; neither the bootstrap nor the repository sets a variable of the runner.
+LF_TEST_INDEX=""
+if [ "$EUID" -ne 0 ] && [ "${VERIFIER_ALLOW_UNPRIVILEGED:-0}" = 1 ] && [ -n "${VERIFIER_TEST_PIPENV_INDEX:-}" ]; then LF_TEST_INDEX=$VERIFIER_TEST_PIPENV_INDEX; fi
 
 log() { printf '[verifier] %s\n' "$*" >&2; }
 
@@ -2050,11 +2054,15 @@ LF_PYTHON_MIRROR=https://github.com/astral-sh/python-build-standalone/releases/d
 # What the Python kinds read of the repository before anything runs, with the image's own Python in
 # isolated mode (nothing of the repository is imported). Where it cannot show that nothing of the
 # repository would be built, it refuses. It prints one of `ok image` (the image's Python will do),
-# `ok X.Y`, or `refuse dynamic|static|local|plain|parent|members|python`.
+# `ok X.Y`, or `refuse dynamic|static|local|plain|parent|members|index|pylock|python`.
 LF_PY_PREFLIGHT='
-import glob, json, os, re, sys, tomllib
+import fnmatch, json, os, re, sys, tomllib
 
-tool, base = sys.argv[1], sys.argv[2]
+tool, base, test_index = sys.argv[1], sys.argv[2], sys.argv[3]
+
+INDEXES = ("https://pypi.org/simple", "https://pypi.org/simple/")
+MAX_MEMBERS = 200
+MAX_ENTRIES = 100000
 
 MANIFEST_BYTES = 2000000
 LOCK_BYTES = 16000000
@@ -2100,6 +2108,74 @@ def read(path, limit):
 
 def load(name, directory=base, limit=MANIFEST_BYTES):
     return tomllib.loads(read(os.path.join(directory, name), limit))
+
+
+# Where Pipenv may take packages from: a list of sources that are all PyPI, with certificates checked.
+def indexes(value):
+    if not isinstance(value, list):
+        refuse("index")
+    for source in value:
+        if not isinstance(source, dict):
+            refuse("index")
+        url = source.get("url")
+        if test_index and url == test_index:
+            continue
+        if url not in INDEXES or source.get("verify_ssl", True) is not True:
+            refuse("index")
+
+
+# The directories the member patterns match. No symlink is followed: a symlinked directory that a
+# pattern matches or a `**` would walk is refused, because uv would read a project nothing checked.
+def members(patterns):
+    found, seen = set(), [0]
+
+    def entries(directory):
+        with os.scandir(directory) as listing:
+            for entry in listing:
+                seen[0] += 1
+                if seen[0] > MAX_ENTRIES:
+                    refuse("members")
+                if entry.is_symlink() or entry.is_dir(follow_symlinks=False):
+                    yield entry
+
+    def real(entry):
+        if not entry.is_symlink():
+            return True
+        if entry.is_dir():
+            refuse("members")
+        return False
+
+    for pattern in patterns:
+        if not isinstance(pattern, str) or re.fullmatch(r"[A-Za-z0-9._@+~/*?-]+", pattern) is None:
+            refuse("members")
+        path = os.path.normpath(os.path.join(base, pattern))
+        if os.path.isabs(path) or path == ".." or path.startswith("../"):
+            refuse("members")
+        current = {"."}
+        for part in [] if path == "." else path.split("/"):
+            matched = set()
+            for directory in sorted(current):
+                if part == "**":
+                    stack = [directory]
+                    while stack:
+                        top = stack.pop()
+                        if top in matched:
+                            continue
+                        matched.add(top)
+                        stack.extend(os.path.normpath(entry.path) for entry in entries(top) if real(entry))
+                elif "*" in part or "?" in part:
+                    matched.update(os.path.normpath(entry.path) for entry in entries(directory) if fnmatch.fnmatchcase(entry.name, part) and real(entry))
+                else:
+                    child = os.path.normpath(os.path.join(directory, part))
+                    if os.path.isdir(child):
+                        if os.path.islink(child):
+                            refuse("members")
+                        matched.add(child)
+            current = matched
+        found.update(current)
+        if len(found) > MAX_MEMBERS:
+            refuse("members")
+    return found
 
 
 def table(value, *keys):
@@ -2275,13 +2351,7 @@ if tool == "uv":
         patterns = table(uv, "workspace").get("members", [])
         if not isinstance(uv["workspace"], dict) or not isinstance(patterns, list):
             refuse("members")
-        found = set()
-        for pattern in patterns:
-            if not isinstance(pattern, str) or re.fullmatch(r"[A-Za-z0-9._@+~/*?-]+", pattern) is None:
-                refuse("members")
-            matched = glob.glob(os.path.join(glob.escape(base), os.path.normpath(pattern)), recursive=True, include_hidden=True)
-            found.update(os.path.normpath(path) for path in matched)
-        for directory in sorted(found - {os.path.normpath(base)}):
+        for directory in sorted(members(patterns) - {os.path.normpath(base)}):
             if os.path.lexists(os.path.join(directory, "pyproject.toml")):
                 project(load("pyproject.toml", directory))
     with open(os.path.join(base, "uv.lock"), "rb") as handle:
@@ -2328,7 +2398,14 @@ if tool == "pipenv":
         else:
             refuse("plain")
 
-    for category, entries in load("Pipfile").items():
+    pipfile = load("Pipfile")
+    if "source" in pipfile:
+        indexes(pipfile["source"])
+    # Pipenv reads a pylock file before Pipfile.lock, and takes its index from it.
+    named_pylock = "pylock_name" in table(pipfile, "pipenv")
+    if named_pylock or any(n == "pylock.toml" or (n.startswith("pylock.") and n.endswith(".toml")) for n in os.listdir(base)):
+        refuse("pylock")
+    for category, entries in pipfile.items():
         if category in ("source", "requires", "scripts", "pipenv"):
             continue
         if not isinstance(entries, dict):
@@ -2355,7 +2432,11 @@ if tool == "pipenv":
                             refuse("plain")
                     elif not marker(item if key == "markers" else key + " " + item):
                         refuse("plain")
-    requires = table(json.loads(read(os.path.join(base, "Pipfile.lock"), LOCK_BYTES)), "_meta", "requires")
+    meta = table(json.loads(read(os.path.join(base, "Pipfile.lock"), LOCK_BYTES)), "_meta")
+    # The sources the lockfile records outrank the Pipfile for part of what Pipenv does.
+    if "sources" in meta:
+        indexes(meta["sources"])
+    requires = table(meta, "requires")
     asked = requires.get("python_version")
     if asked is None:
         full = requires.get("python_full_version")
@@ -2370,7 +2451,7 @@ if tool == "pipenv":
 lockfile_preflight() {
   local rc code="" value=""
   : >"$OUT/preflight"
-  OP_STDOUT="$OUT/preflight" sandbox_op "$LF_TOOL_ROOT/usr/local/bin/python3" -I -c "$LF_PY_PREFLIGHT" "$LF_TOOL" "$LF_DIR"
+  OP_STDOUT="$OUT/preflight" sandbox_op "$LF_TOOL_ROOT/usr/local/bin/python3" -I -c "$LF_PY_PREFLIGHT" "$LF_TOOL" "$LF_DIR" "$LF_TEST_INDEX"
   rc=$?
   OP_STDOUT=/dev/null
   if [ "$rc" -eq 0 ]; then read -r code value <"$OUT/preflight"; fi
@@ -2381,13 +2462,17 @@ lockfile_preflight() {
       return 0
       ;;
     refuse)
+      local own="update this lockfile with your own runner"
+      local static="write name, version and dependencies in [project], remove dynamic and [tool.poetry], or $own"
       case "$value" in
-        dynamic) LF_WHY="a project in this repository computes its version or dependencies when it is built, and reading it would run its code, so nothing was run" ;;
-        static) LF_WHY="a project in this repository does not state its name, version and dependencies plainly, so reading it could run its code, and nothing was run" ;;
-        local) LF_WHY="a dependency of this project is a directory, file or repository that would be built, which runs its code, so nothing was run" ;;
-        plain) LF_WHY="a dependency of this project is not written as a plain package name and version, so nothing was run" ;;
-        parent) LF_WHY="a directory above the lockfile is a uv workspace, which would read projects this runner has not checked, so nothing was run" ;;
-        members) LF_WHY="the uv workspace members are written in a way this runner does not follow, so nothing was run" ;;
+        dynamic) LF_WHY="a project in this repository computes its version or dependencies when it is built, and reading it would run its code, so nothing was run; $static" ;;
+        static) LF_WHY="a project in this repository does not state its name, version and dependencies plainly, so reading it could run its code, and nothing was run; $static" ;;
+        local) LF_WHY="a dependency of this project is a directory, file or repository that would be built, which runs its code, so nothing was run; depend on a release from a package index, or $own" ;;
+        plain) LF_WHY="a dependency of this project is not written as a plain package name and version, so nothing was run; write it as a name with version specifiers, or $own" ;;
+        parent) LF_WHY="a directory above the lockfile is a uv workspace, which would read projects this runner has not checked, so nothing was run; remove that workspace table, or $own" ;;
+        members) LF_WHY="the uv workspace members are written in a way this runner does not follow, so nothing was run; list at most 200 plain directories of the repository, none reached through a symlink, or $own" ;;
+        index) LF_WHY="this project names another package index than https://pypi.org/simple, or turns its certificate check off, so nothing was run; a private index needs your own runner" ;;
+        pylock) LF_WHY="this project has a pylock.toml, which Pipenv would take its index from, so nothing was run; remove it, or $own" ;;
         *) LF_WHY="the Python version this project asks for is not one this runner uses, so nothing was run" ;;
       esac
       return 1
