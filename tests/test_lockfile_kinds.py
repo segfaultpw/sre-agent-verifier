@@ -20,17 +20,22 @@ from lockfile_kinds_support import (
     uv_lock,
 )
 from session_support import git
+from support import VERIFIER, read
 
 KINDS = kinds()
 
 POETRY1 = "this poetry.lock was not written by Poetry 2, so it was left as it is"
+OWN = "update this lockfile with your own runner"
+STATIC_REMEDY = "; write name, version and dependencies in [project], remove dynamic and [tool.poetry], or " + OWN
 SENTENCE = {
-    "dynamic": "a project in this repository computes its version or dependencies when it is built, and reading it would run its code, so nothing was run",
-    "static": "a project in this repository does not state its name, version and dependencies plainly, so reading it could run its code, and nothing was run",
-    "local": "a dependency of this project is a directory, file or repository that would be built, which runs its code, so nothing was run",
-    "plain": "a dependency of this project is not written as a plain package name and version, so nothing was run",
-    "parent": "a directory above the lockfile is a uv workspace, which would read projects this runner has not checked, so nothing was run",
-    "members": "the uv workspace members are written in a way this runner does not follow, so nothing was run",
+    "dynamic": "a project in this repository computes its version or dependencies when it is built, and reading it would run its code, so nothing was run" + STATIC_REMEDY,
+    "static": "a project in this repository does not state its name, version and dependencies plainly, so reading it could run its code, and nothing was run" + STATIC_REMEDY,
+    "local": "a dependency of this project is a directory, file or repository that would be built, which runs its code, so nothing was run; depend on a release from a package index, or " + OWN,
+    "plain": "a dependency of this project is not written as a plain package name and version, so nothing was run; write it as a name with version specifiers, or " + OWN,
+    "parent": "a directory above the lockfile is a uv workspace, which would read projects this runner has not checked, so nothing was run; remove that workspace table, or " + OWN,
+    "members": "the uv workspace members are written in a way this runner does not follow, so nothing was run; list at most 200 plain directories of the repository, none reached through a symlink, or " + OWN,
+    "index": "this project names another package index than https://pypi.org/simple, or turns its certificate check off, so nothing was run; a private index needs your own runner",
+    "pylock": "this project has a pylock.toml, which Pipenv would take its index from, so nothing was run; remove it, or " + OWN,
     "unread": "the project's files could not be read, so nothing was run",
 }
 CONSTRAINT = {
@@ -618,6 +623,122 @@ class RepositoryCodeTest(KindCase):
         report = self.committed(KINDS["uv"], {name: planted for name in ("tomllib.py", "glob.py", "json.py", "re.py", "sitecustomize.py")})
         self.assertEqual(report["status"], "ok", json.dumps(report)[:600])
         self.assertFalse(marker.exists())
+
+    def symlinked(self, fx, links, files=()):
+        self.commit_fixture(fx)
+        for path, text in dict(files).items():
+            target = self.origin / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+        for path, target in links.items():
+            (self.origin / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.origin / path).symlink_to(target)
+        git(self.origin, "add", "-A")
+        git(self.origin, "commit", "-q", "-m", "links")
+        self.sha = git(self.origin, "rev-parse", "HEAD")
+        platform, done = self.run_kind(fx, timeout=60)
+        self.assertRunnerOk(done)
+        return self.report(platform)
+
+    def test_uv_member_patterns_follow_no_symlink(self):
+        member = {"real/m/pyproject.toml": PYPROJECT}
+        rows = (
+            ('["**/zz"]', {"a": ".", "b": ".", "c": "."}),
+            ('["packages/*"]', {"packages/m": "../real/m"}),
+            ('["packages/m"]', {"packages/m": "../real/m"}),
+            ('["linked/*"]', {"linked": "real"}),
+            ('["real/**"]', {"real/again": "."}),
+        )
+        for patterns, links in rows:
+            with self.subTest(members=patterns, links=sorted(links)):
+                self.setUp()
+                fx = dict(KINDS["uv"], manifest_text=PYPROJECT + "[tool.uv.workspace]\nmembers = %s\n" % patterns)
+                report = self.symlinked(fx, links, member)
+                self.assertEqual((report["status"], report.get("runner_error")), ("failed", SENTENCE["members"]), report["excerpt"])
+                self.nothing_ran()
+
+    def test_uv_takes_a_symlinked_file_and_a_symlink_no_pattern_matches(self):
+        fx = dict(KINDS["uv"], manifest_text=PYPROJECT + '[tool.uv.workspace]\nmembers = ["packages/*"]\n')
+        report = self.symlinked(fx, {"elsewhere": "real", "packages/notes": "../README"}, {"real/pyproject.toml": PYPROJECT, "packages/m/pyproject.toml": PYPROJECT})
+        self.assertEqual(report["status"], "ok", json.dumps(report)[:600])
+
+    def test_uv_bounds_the_members_it_follows(self):
+        def packages(count):
+            return {"packages/m%d/pyproject.toml" % n: PYPROJECT for n in range(count)}
+
+        root = PYPROJECT + '[tool.uv.workspace]\nmembers = ["packages/*"]\n'
+        self.assertEqual(self.committed(dict(KINDS["uv"], manifest_text=root), packages(200))["status"], "ok")
+        self.setUp()
+        self.exactly(dict(KINDS["uv"], manifest_text=root), packages(201), "members")
+        for patterns in ('["../*"]', '["/etc"]', '["packages/../../x"]'):
+            with self.subTest(members=patterns):
+                self.setUp()
+                self.exactly(dict(KINDS["uv"], manifest_text=PYPROJECT + "[tool.uv.workspace]\nmembers = %s\n" % patterns), {}, "members")
+
+    def with_source(self, source):
+        return PIPFILE.replace('[[source]]\nurl = "https://pypi.org/simple"\nname = "pypi"\n', source)
+
+    def test_pipenv_takes_no_index_but_pypi(self):
+        sources = [
+            '[[source]]\nurl = "%s"\n' % url
+            for url in (
+                "file:///work/repo/simple", "http://pypi.org/simple", "https://example.invalid/simple", "https://pypi.org/simple/x",
+                "https://user:secret@pypi.org/simple", "https://pypi.org.example.invalid/simple", "$INDEX", "${INDEX}", "https://${HOST}/simple",
+                "http://127.0.0.1:9/simple",
+            )
+        ]
+        sources += [
+            '[[source]]\nurl = "https://pypi.org/simple"\nverify_ssl = false\n',
+            '[[source]]\nurl = "https://pypi.org/simple"\nverify_ssl = "false"\n',
+            '[[source]]\nname = "x"\n',
+            '[source]\nurl = "https://pypi.org/simple"\n',
+            '[[source]]\nurl = "https://pypi.org/simple"\n[[source]]\nurl = "file:///tmp/x"\n',
+        ]
+        rows = [self.with_source(s) for s in sources] + ['source = "https://pypi.org/simple"\n[packages]\nleaf = "*"\n']
+        self.each("pipenv", rows, "index")
+
+    def test_pipenv_takes_pypi_however_it_is_written(self):
+        for source in ('[[source]]\nurl = "https://pypi.org/simple/"\nverify_ssl = true\n', ""):
+            with self.subTest(source=source):
+                self.setUp()
+                self.assertEqual(self.committed(dict(KINDS["pipenv"], manifest_text=self.with_source(source)), {})["status"], "ok")
+
+    def test_pipenv_holds_the_lockfiles_sources_to_the_same(self):
+        for sources in ([{"url": "file:///work/repo/simple"}], [{"url": "https://pypi.org/simple", "verify_ssl": False}], "x"):
+            with self.subTest(sources=sources):
+                self.setUp()
+                lock = json.loads(KINDS["pipenv"]["before"])
+                lock["_meta"]["sources"] = sources
+                self.exactly(dict(KINDS["pipenv"], before=json.dumps(lock, indent=4) + "\n"), {}, "index")
+
+    def test_pipenv_refuses_a_pylock_file(self):
+        for name in ("pylock.toml", "pylock.dev.toml"):
+            with self.subTest(name=name):
+                self.setUp()
+                self.exactly(KINDS["pipenv"], {name: 'lock-version = "1.0"\n'}, "pylock")
+        self.setUp()
+        self.exactly(dict(KINDS["pipenv"], manifest_text=PIPFILE + '[pipenv]\npylock_name = "d"\n'), {}, "pylock")
+
+    def test_neither_the_bootstrap_nor_the_repository_can_allow_another_index(self):
+        url = "http://127.0.0.1:9/simple"
+        fx = dict(KINDS["pipenv"], manifest_text=self.with_source('[[source]]\nurl = "%s"\nverify_ssl = false\n' % url))
+        planted = "VERIFIER_TEST_PIPENV_INDEX=%s\nLF_TEST_INDEX=%s\n" % (url, url)
+        self.commit_fixture(fx)
+        (self.origin / ".env").write_text(planted)
+        git(self.origin, "add", "-A")
+        git(self.origin, "commit", "-q", "-m", "env")
+        self.sha = git(self.origin, "rev-parse", "HEAD")
+        bootstrap = self.bootstrap(fx, lockfile={"env": {"VERIFIER_TEST_PIPENV_INDEX": url}, "index": url}, env={"VERIFIER_TEST_PIPENV_INDEX": url}, VERIFIER_TEST_PIPENV_INDEX=url)
+        platform, done = self.run_kind(fx, bootstrap=bootstrap, step_env=planted.splitlines(), extra={"LF_TEST_INDEX": url})
+        self.assertRunnerOk(done)
+        self.assertEqual(self.report(platform).get("runner_error"), SENTENCE["index"])
+        self.nothing_ran()
+        # A root runner, the only kind a platform starts, never reads the variable.
+        runner = read(VERIFIER / "run.sh")
+        reads = [line for line in runner.splitlines() if "VERIFIER_TEST_PIPENV_INDEX" in line]
+        self.assertEqual(len(reads), 1)
+        self.assertTrue(reads[0].startswith('if [ "$EUID" -ne 0 ] && [ "${VERIFIER_ALLOW_UNPRIVILEGED:-0}" = 1 ] && '), reads[0])
+        self.assertIn('\nLF_TEST_INDEX=""\n', runner)
 
 
 class OldRowsStayTest(KindCase):

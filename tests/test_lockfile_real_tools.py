@@ -330,14 +330,14 @@ class KindToolCase(RealToolCase):
         path.write_text("#!/bin/sh\ntouch %s\nexit 1\n" % marker)
         path.chmod(0o755)
 
-    def run_kind(self, fx, step_env):
+    def run_kind(self, fx, step_env, extra=None):
         lines = ["FAKE_RESULTS=%s" % self.results] + step_env
         self.step_env.write_text("\n".join(lines) + "\n")
         platform = self.platform({"bootstrap": self.bootstrap(fx), "validate_result": "lockfile"})
         done = self.run_runner(
             platform,
             path=LOCKFILE_PATH,
-            extra={"VERIFIER_STEP_ENV_FILE": str(self.step_env), "VERIFIER_TEST_TOOL_ROOT": str(self.root)},
+            extra=dict(extra or {}, VERIFIER_STEP_ENV_FILE=str(self.step_env), VERIFIER_TEST_TOOL_ROOT=str(self.root)),
             timeout=300,
         )
         self.assertRunnerOk(done)
@@ -612,6 +612,79 @@ class PipenvTest(PythonToolCase):
     def setUp(self):
         super().setUp()
         self.link("opt/lock-tools/bin/pipenv", shutil.which("pipenv"))
+        # The loopback index stands in for PyPI. Only an unprivileged test runner reads this.
+        self.allow_loopback = True
+
+    def run_kind(self, fx, step_env):
+        extra = {"VERIFIER_TEST_PIPENV_INDEX": self.index.simple()} if self.allow_loopback else {}
+        return super().run_kind(fx, step_env, extra)
+
+    def hostile_index(self):
+        """The index's leaf names a directory of the repository, whose build backend leaves the marker."""
+        self.backend("evil", self.STATIC)
+        self.index.publish("leaf", "1.2.0", ["evil @ file://%s/evil" % (self.work / "repo")])
+
+    def committed_index(self):
+        """The index as static files in the repository; answers the URL a clone would have it at."""
+        for name, files in self.index.files.items():
+            directory = self.origin / "simple" / name
+            directory.mkdir(parents=True)
+            for file_name, body in files.items():
+                (directory / file_name).write_bytes(body)
+            links = "".join('<a href="%s">%s</a>' % (f, f) for f in files)
+            (directory / "index.html").write_text("<html><body>%s</body></html>" % links)
+        return "file://%s/simple" % (self.work / "repo")
+
+    def point(self, name, url):
+        path = self.origin / name
+        text = path.read_text()
+        self.assertIn(self.index.simple(), text)
+        path.write_text(text.replace(self.index.simple(), url))
+
+    def refused_index(self, words="names another package index"):
+        self.commit_all()
+        report = self.run_kind(self.fx("Pipfile.lock", "Pipfile", [("leaf", "1.2.0")]), self.step)
+        self.assertRefused(report, words)
+
+    def test_a_committed_file_index_is_refused_and_nothing_it_names_is_built(self):
+        self.project()
+        self.allow_loopback = False
+        self.hostile_index()
+        url = self.committed_index()
+        self.point("Pipfile", url)
+        self.point("Pipfile.lock", url)
+        self.refused_index()
+
+    def test_an_http_index_of_the_repository_is_refused_and_nothing_it_names_is_built(self):
+        self.project()
+        self.allow_loopback = False
+        self.hostile_index()
+        self.refused_index()
+
+    def honest_pypi_beside_a_hostile_index(self):
+        """The Pipfile's index (standing in for PyPI, and reachable) serves a clean leaf; the repository
+        also holds an index whose leaf names a directory of the repository."""
+        self.project()
+        self.hostile_index()
+        url = self.committed_index()
+        del self.index.files["leaf"]
+        for version in ("1.0.0", "1.2.0"):
+            self.index.publish("leaf", version)
+        return url
+
+    def test_the_index_the_lockfile_names_is_held_to_the_same(self):
+        url = self.honest_pypi_beside_a_hostile_index()
+        self.point("Pipfile.lock", url)
+        self.refused_index()
+
+    def test_a_pylock_file_cannot_name_the_index(self):
+        url = self.honest_pypi_beside_a_hostile_index()
+        entry = '[[packages]]\nname = "%s"\nversion = "%s"\nindex = "%s"\n'
+        (self.origin / "pylock.toml").write_text(
+            'lock-version = "1.0"\ncreated-by = "x"\n' + "".join(entry % (n, v, url) for n, v in (("app-dep", "1.0.0"), ("leaf", "1.0.0"), ("devtool", "1.0.0")))
+            + '[[tool.pipenv.sources]]\nname = "local"\nurl = "%s"\nverify_ssl = false\n' % url
+        )
+        self.refused_index("pylock.toml")
 
     def project(self):
         (self.origin / "Pipfile").write_text(
