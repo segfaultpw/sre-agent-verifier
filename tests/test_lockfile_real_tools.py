@@ -2,18 +2,22 @@
 module proxy on loopback (tests/registry_support.py). Each is skipped when the host has not got the tool
 (never failed, whatever VERIFIER_TESTS_REQUIRE_TOOLS says: a runner image carries one version of each, and
 what is pinned here is the runner's argument vector working with a real tool, not that a host has one).
+uv, Poetry, Pipenv, Cargo and Bundler (runner version 6) run the same way against a local simple index,
+sparse index and compact index, each with what a repository could plant to have its own code run.
 The other ecosystems (Mix, Composer) and Yarn Berry have no offline form that needs no network or no
 package of their own, and are proved by the stand-in in tests/test_lockfile.py and, inside the images, by
 verifier/test/contract.sh. Standard library only."""
 
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import unittest
 
 from lockfile_support import LOCKFILE_PATH, LockfileCase
-from registry_support import GoProxy, NpmRegistry
+from registry_support import CargoIndex, GemIndex, GoProxy, NpmRegistry, PyPIIndex
 from session_support import GIT_ENV, git
 
 
@@ -289,6 +293,334 @@ class GoTest(RealToolCase):
         report = platform.body("result.json")
         self.assertEqual(report["status"], "failed", "GOTOOLCHAIN=local: a newer toolchain is not fetched")
         self.assertIn("GOTOOLCHAIN=local", report["excerpt"])
+
+def real_cargo():
+    """cargo itself, not rustup's proxy of it (which reads the repository's rust-toolchain file and may
+    download the toolchain it names)."""
+    found = shutil.which("cargo")
+    if not found:
+        return None
+    if os.path.basename(os.path.realpath(found)) != "rustup":
+        return found
+    done = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True, timeout=60, cwd="/")
+    path = os.path.join(done.stdout.strip(), "bin", "cargo")
+    return path if done.returncode == 0 and os.path.exists(path) else None
+
+
+class KindToolCase(RealToolCase):
+    """The real tools behind the paths the runner calls (VERIFIER_TEST_TOOL_ROOT)."""
+
+    def setUp(self):
+        super().setUp()
+        self.root = self.dir / "tool-root"
+        self.link("usr/local/bin/python3", shutil.which("python3"))
+
+    def link(self, relative, target):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(target, path)
+        return str(path)
+
+    def marker(self, name):
+        return self.dir / ("ran-" + name)
+
+    def program(self, path, marker):
+        """A program the repository holds: running it leaves the marker."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\ntouch %s\nexit 1\n" % marker)
+        path.chmod(0o755)
+
+    def run_kind(self, fx, step_env):
+        lines = ["FAKE_RESULTS=%s" % self.results] + step_env
+        self.step_env.write_text("\n".join(lines) + "\n")
+        platform = self.platform({"bootstrap": self.bootstrap(fx), "validate_result": "lockfile"})
+        done = self.run_runner(
+            platform,
+            path=LOCKFILE_PATH,
+            extra={"VERIFIER_STEP_ENV_FILE": str(self.step_env), "VERIFIER_TEST_TOOL_ROOT": str(self.root)},
+            timeout=300,
+        )
+        self.assertRunnerOk(done)
+        return platform.body("result.json")
+
+    def assertMoved(self, report, lock):
+        self.assertEqual(report["status"], "ok", json.dumps(report)[:2000])
+        self.assertEqual([f["path"] for f in report["files"]], [lock], "the lockfile alone")
+        return self.file_of(report, lock)
+
+    def assertNothingRan(self):
+        self.assertEqual(sorted(p.name for p in self.dir.glob("ran-*")), [], "code of the repository ran")
+
+
+class PythonToolCase(KindToolCase):
+    def setUp(self):
+        super().setUp()
+        self.index = PyPIIndex()
+        self.addCleanup(self.index.stop)
+        # `uv venv --seed` installs pip from the default index; nothing here uses it.
+        self.index.publish("pip", "26.0")
+        self.index.publish("leaf", "1.0.0")
+        self.index.publish("app-dep", "1.0.0", ["leaf>=1.0"])
+        self.index.publish("devtool", "1.0.0")
+        self.env = {
+            "UV_DEFAULT_INDEX": self.index.simple(),
+            "UV_CACHE_DIR": str(self.dir / "uv-cache"),
+            "POETRY_CACHE_DIR": str(self.dir / "poetry-cache"),
+            "PIPENV_CACHE_DIR": str(self.dir / "pipenv-cache"),
+            "PIP_CACHE_DIR": str(self.dir / "pip-cache"),
+        }
+        self.step = ["%s=%s" % pair for pair in self.env.items()]
+        self.link("opt/lock-tools/bin/uv", shutil.which("uv"))
+
+    def fx(self, lock, manifest, updates):
+        return dict(eco="PyPI", lock=lock, manifest=manifest, dir="", updates=updates)
+
+    def baseline(self, argv):
+        env = dict(self.env, HOME=str(self.home), PIPENV_VENV_IN_PROJECT="0")
+        self.tool(argv, self.origin, env)
+
+    def plant(self):
+        """What picks a Python in a repository: a committed .venv and a .python-version naming a program."""
+        self.program(self.origin / ".venv/bin/python", self.marker("dot-venv"))
+        (self.origin / ".venv/bin/python3").symlink_to("python")
+        (self.origin / ".venv/pyvenv.cfg").write_text("home = /usr/bin\n")
+        self.program(self.origin / "evilpython", self.marker("python-version"))
+        (self.origin / ".python-version").write_text("./evilpython\n")
+        # Modules named like the ones the tools start: `python -m pip` from the project's directory
+        # would import these.
+        for module in ("pip", "pipenv", "poetry", "virtualenv", "packaging", "build", "setuptools"):
+            (self.origin / module).mkdir()
+            (self.origin / module / "__init__.py").write_text("open(%r, 'w').close()\n" % str(self.marker("module-" + module)))
+            (self.origin / module / "__main__.py").write_text("")
+
+
+@unittest.skipUnless(have("uv"), "needs uv")
+class UvTest(PythonToolCase):
+    def pyproject(self, dependencies='"app-dep"', extra=""):
+        (self.origin / "pyproject.toml").write_text(
+            '[project]\nname = "app"\nversion = "1.0.0"\nrequires-python = ">=3.10"\ndependencies = [%s]\n'
+            '[[tool.uv.index]]\nurl = "%s"\ndefault = true\n%s' % (dependencies, self.index.simple(), extra)
+        )
+
+    def locked(self, *publish):
+        self.baseline(["uv", "lock", "--no-build"])
+        for args in publish:
+            self.index.publish(*args)
+
+    def test_a_transitive_package_moves_exactly_and_nothing_the_repository_holds_runs(self):
+        self.pyproject()
+        self.locked(("leaf", "1.2.0"), ("leaf", "1.3.0"))
+        self.plant()
+        before = (self.origin / "uv.lock").read_text()
+        self.commit_all()
+        lock = self.assertMoved(self.run_kind(self.fx("uv.lock", "pyproject.toml", [("leaf", "1.2.0")]), self.step), "uv.lock")
+        self.assertIn('name = "leaf"\nversion = "1.2.0"', lock)
+        self.assertEqual(lock.splitlines()[:2], before.splitlines()[:2], "the format lines are unchanged")
+        self.assertNothingRan()
+
+    def test_a_package_with_no_wheel_is_a_failure_and_is_not_built(self):
+        self.pyproject()
+        self.locked()
+        self.commit_all()
+        self.index.publish_sdist("leaf", "1.2.0", self.marker("sdist"))
+        report = self.run_kind(self.fx("uv.lock", "pyproject.toml", [("leaf", "1.2.0")]), self.step)
+        self.assertEqual((report["status"], report["files"]), ("failed", []), json.dumps(report)[:1500])
+        self.assertIn("or a package has no wheel", report["excerpt"])
+        self.assertNothingRan()
+
+    def test_a_project_that_would_be_built_to_be_read_is_refused(self):
+        self.pyproject()
+        self.locked(("leaf", "1.2.0"))
+        text = (self.origin / "pyproject.toml").read_text()
+        text = text.replace('version = "1.0.0"\n', 'dynamic = ["version"]\n')
+        (self.origin / "pyproject.toml").write_text('[build-system]\nrequires = []\nbackend-path = ["."]\nbuild-backend = "be"\n' + text)
+        (self.origin / "be.py").write_text("open(%r, 'w').close()\n" % str(self.marker("backend")))
+        self.commit_all()
+        report = self.run_kind(self.fx("uv.lock", "pyproject.toml", [("leaf", "1.2.0")]), self.step)
+        self.assertIn("computes its version or dependencies", report["runner_error"])
+        self.assertNothingRan()
+
+
+@unittest.skipUnless(have("uv", "poetry"), "needs uv and poetry")
+class PoetryTest(PythonToolCase):
+    def setUp(self):
+        super().setUp()
+        self.link("opt/lock-tools/bin/poetry", shutil.which("poetry"))
+
+    def project(self, extra=""):
+        # The host's own Python, so that the venv of the run downloads none.
+        (self.origin / "pyproject.toml").write_text(
+            '[project]\nname = "app"\nversion = "1.0.0"\nrequires-python = ">=%d.%d,<4"\ndependencies = ["app-dep"]\n\n'
+            '[dependency-groups]\ndev = ["devtool"]\n\n'
+            '[[tool.poetry.source]]\nname = "local"\nurl = "%s"\npriority = "primary"\n%s' % (sys.version_info[0], sys.version_info[1], self.index.simple(), extra)
+        )
+        self.baseline(["poetry", "lock", "--no-interaction", "--no-plugins"])
+
+    def test_exact_versions_the_manifest_identical_and_a_development_package_in_its_group(self):
+        self.project()
+        self.index.publish("leaf", "1.2.0")
+        self.index.publish("leaf", "1.3.0")
+        self.index.publish("devtool", "1.1.0")
+        self.index.publish("devtool", "2.0.0")
+        self.plant()
+        self.commit_all()
+        fx = self.fx("poetry.lock", "pyproject.toml", [("leaf", "1.2.0"), ("devtool", "1.1.0")])
+        lock = self.assertMoved(self.run_kind(fx, self.step), "poetry.lock")
+        self.assertIn('name = "leaf"\nversion = "1.2.0"', lock)
+        devtool = lock.split('name = "devtool"')[1].split("[[package]]")[0]
+        self.assertIn('version = "1.1.0"', devtool)
+        self.assertIn('groups = ["dev"]', devtool)
+        self.assertNothingRan()
+
+    def test_requires_plugins_installs_nothing(self):
+        self.project('[tool.poetry.requires-plugins]\nplant = ">=1"\n')
+        self.index.publish("plant", "1.0.0")
+        self.index.publish("leaf", "1.2.0")
+        self.commit_all()
+        del self.index.hits[:]
+        self.assertMoved(self.run_kind(self.fx("poetry.lock", "pyproject.toml", [("leaf", "1.2.0")]), self.step), "poetry.lock")
+        self.assertNotIn("/simple/plant/", self.index.hits)
+
+
+@unittest.skipUnless(have("uv", "pipenv"), "needs uv and pipenv")
+class PipenvTest(PythonToolCase):
+    def setUp(self):
+        super().setUp()
+        self.link("opt/lock-tools/bin/pipenv", shutil.which("pipenv"))
+
+    def project(self):
+        (self.origin / "Pipfile").write_text(
+            '[[source]]\nurl = "%s"\nverify_ssl = false\nname = "local"\n\n[packages]\napp-dep = "*"\n\n[dev-packages]\ndevtool = "*"\n' % self.index.simple()
+        )
+        venv = self.dir / "baseline-venv"
+        self.baseline(["uv", "venv", "--seed", "--python", shutil.which("python3"), str(venv)])
+        self.tool(["pipenv", "lock"], self.origin, dict(self.env, HOME=str(self.home), VIRTUAL_ENV=str(venv), PIPENV_YES="1"))
+
+    def test_exact_versions_the_pipfile_and_meta_as_they_were_and_the_env_file_not_loaded(self):
+        self.project()
+        for version in ("1.2.0", "1.3.0"):
+            self.index.publish("leaf", version)
+        self.index.publish("devtool", "1.1.0")
+        self.index.publish("devtool", "2.0.0")
+        self.plant()
+        (self.origin / "evil").mkdir()
+        (self.origin / "evil/sitecustomize.py").write_text("open(%r, 'w').close()\n" % str(self.marker("dot-env")))
+        (self.origin / ".env").write_text("PYTHONPATH=%s\nPIPENV_PYTHON=%s\n" % (self.work / "repo/evil", self.work / "repo/evilpython"))
+        meta = json.loads((self.origin / "Pipfile.lock").read_text())["_meta"]
+        self.commit_all()
+        fx = self.fx("Pipfile.lock", "Pipfile", [("leaf", "1.2.0"), ("devtool", "1.1.0")])
+        lock = json.loads(self.assertMoved(self.run_kind(fx, self.step), "Pipfile.lock"))
+        self.assertEqual(lock["default"]["leaf"]["version"], "==1.2.0")
+        self.assertEqual(lock["develop"]["devtool"]["version"], "==1.1.0")
+        self.assertEqual(lock["_meta"], meta)
+        self.assertNothingRan()
+
+    def test_a_package_with_no_wheel_is_a_failure_and_is_not_built(self):
+        self.project()
+        self.commit_all()
+        self.index.publish_sdist("leaf", "1.2.0", self.marker("sdist"))
+        report = self.run_kind(self.fx("Pipfile.lock", "Pipfile", [("leaf", "1.2.0")]), self.step)
+        self.assertEqual((report["status"], report["files"]), ("failed", []), json.dumps(report)[:1500])
+        self.assertIn("or a package has no wheel", report["excerpt"])
+        self.assertNothingRan()
+
+
+@unittest.skipUnless(real_cargo(), "needs cargo")
+class CargoTest(KindToolCase):
+    def setUp(self):
+        super().setUp()
+        cargo = real_cargo()
+        rustc = os.path.join(os.path.dirname(cargo), "rustc")
+        self.link("opt/rust/bin/cargo", cargo)
+        self.link("opt/rust/bin/rustc", rustc if os.path.exists(rustc) else shutil.which("rustc"))
+        self.index = CargoIndex()
+        self.addCleanup(self.index.stop)
+        for name, version, deps in (("leaf", "1.0.0", ()), ("leaf", "0.3.0", ()), ("app-dep", "1.0.0", (("leaf", "^1.0"),)), ("old-dep", "1.0.0", (("leaf", "^0.3"),))):
+            self.index.publish(name, version, deps)
+        self.cargo_home = self.dir / "cargo-home"
+        self.cargo_home.mkdir()
+        (self.cargo_home / "config.toml").write_text(self.index.config())
+        self.step = ["CARGO_HOME=%s" % self.cargo_home]
+        (self.origin / "src").mkdir()
+        (self.origin / "src/lib.rs").write_text("")
+        (self.origin / "Cargo.toml").write_text('[package]\nname = "app"\nversion = "1.0.0"\nedition = "2021"\n\n[dependencies]\napp-dep = "1"\nold-dep = "1"\n')
+        self.tool([cargo, "generate-lockfile"], self.origin, {"CARGO_HOME": str(self.cargo_home)})
+        self.index.publish("leaf", "1.2.0")
+        self.index.publish("leaf", "1.3.0")
+
+    def fx(self, updates):
+        return dict(eco="crates.io", lock="Cargo.lock", manifest="Cargo.toml", dir="", updates=updates)
+
+    def test_one_copy_moves_exactly_and_nothing_the_repository_configures_runs(self):
+        program = self.dir / "planted-program"
+        self.program(program, self.marker("config"))
+        (self.origin / ".cargo").mkdir()
+        (self.origin / ".cargo/config.toml").write_text(
+            '[build]\nrustc = "%s"\nrustc-wrapper = "%s"\n[registry]\nglobal-credential-providers = ["%s"]\n'
+            '[registries.evil]\nindex = "sparse+http://127.0.0.1:9/"\ncredential-provider = "%s"\n[source.crates-io]\nreplace-with = "evil"\n' % ((program,) * 4)
+        )
+        (self.origin / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "nightly"\n')
+        (self.origin / "build.rs").write_text("fn main() { std::fs::write(%s, b\"\").unwrap(); }\n" % json.dumps(str(self.marker("build-rs"))))
+        before = (self.origin / "Cargo.lock").read_text()
+        self.commit_all()
+        lock = self.assertMoved(self.run_kind(self.fx([("leaf", "1.2.0")]), self.step), "Cargo.lock")
+        self.assertIn('name = "leaf"\nversion = "1.2.0"', lock)
+        self.assertIn('name = "leaf"\nversion = "0.3.0"', lock, "the copy on the other line stays")
+        self.assertIn([l for l in before.splitlines() if l.startswith("version = ")][0], lock.splitlines(), "the lock's format line")
+        self.assertNothingRan()
+
+    def test_a_version_the_requirement_excludes_is_a_failure_with_the_hint(self):
+        self.index.publish("leaf", "1.4.0")
+        (self.origin / "Cargo.toml").write_text((self.origin / "Cargo.toml").read_text() + 'leaf = ">=1, <1.2"\n')
+        self.tool([real_cargo(), "generate-lockfile"], self.origin, {"CARGO_HOME": str(self.cargo_home)})
+        self.commit_all()
+        report = self.run_kind(self.fx([("leaf", "1.4.0")]), self.step)
+        self.assertEqual((report["status"], report["files"]), ("failed", []), json.dumps(report)[:1500])
+        self.assertIn("the version constraint in Cargo.toml may not allow it", report["excerpt"])
+
+
+def bundler_at_least(major, minor):
+    """BUNDLE_VERSION, which keeps Bundler from switching to the lock's own release, is in 2.6 and later."""
+    if not have("bundle", "ruby"):
+        return False
+    done = subprocess.run(["bundle", "--version"], capture_output=True, text=True, timeout=60, cwd="/")
+    found = re.search(r"(\d+)\.(\d+)\.", done.stdout)
+    return bool(found) and (int(found.group(1)), int(found.group(2))) >= (major, minor)
+
+
+@unittest.skipUnless(bundler_at_least(2, 6), "needs bundler 2.6 or later")
+class BundlerTest(KindToolCase):
+    def setUp(self):
+        super().setUp()
+        self.link("usr/local/bin/bundle", shutil.which("bundle"))
+        self.index = GemIndex()
+        self.addCleanup(self.index.stop)
+        self.index.publish("leaf", "2.2.6")
+        self.index.publish("app-dep", "1.0.0", [("leaf", ">= 2.0")])
+        self.index.publish("devtool", "1.0.0")
+        self.step = []
+
+    def test_exact_versions_the_gemfile_and_trailing_sections_as_they_were(self):
+        gemfile = 'source "%s"\nruby "3.2.2"\nplugin "plant"\ngem "app-dep"\n\ngroup :development do\n  gem "devtool"\nend\n' % self.index.url()
+        (self.origin / "Gemfile").write_text(gemfile)
+        self.tool(["bundle", "lock"], self.origin, {"HOME": str(self.home), "BUNDLE_PLUGINS": "false", "BUNDLE_APP_CONFIG": str(self.dir / "bundle-config")})
+        lock = (self.origin / "Gemfile.lock").read_text()
+        head, _sep, _tail = lock.partition("\nRUBY VERSION\n")
+        self.assertTrue(_sep, lock)
+        before = head + "\nRUBY VERSION\n   ruby 3.2.2p53\n\nBUNDLED WITH\n   2.4.1\n"
+        (self.origin / "Gemfile.lock").write_text(before)
+        for name, version in (("leaf", "2.2.8"), ("leaf", "2.2.26"), ("devtool", "1.1.0"), ("devtool", "2.0.0")):
+            self.index.publish(name, version)
+        (self.origin / ".bundle").mkdir()
+        (self.origin / ".bundle/config").write_text('---\nBUNDLE_GEMFILE: "other"\nBUNDLE_FROZEN: "true"\n')
+        self.commit_all()
+        fx = dict(eco="RubyGems", lock="Gemfile.lock", manifest="Gemfile", dir="", updates=[("leaf", "2.2.8"), ("devtool", "1.1.0")])
+        moved = self.assertMoved(self.run_kind(fx, self.step), "Gemfile.lock")
+        self.assertIn("    leaf (2.2.8)\n", moved)
+        self.assertIn("    devtool (1.1.0)\n", moved)
+        self.assertEqual(moved[moved.index("\nDEPENDENCIES\n"):].split("\n\n")[0], before[before.index("\nDEPENDENCIES\n"):].split("\n\n")[0])
+        self.assertTrue(moved.endswith("\nRUBY VERSION\n   ruby 3.2.2p53\n\nBUNDLED WITH\n   2.4.1\n"), moved[-200:])
+        self.assertEqual(list(self.work.glob("**/plugin/index")), [], "no plugin was installed")
 
 
 if __name__ == "__main__":

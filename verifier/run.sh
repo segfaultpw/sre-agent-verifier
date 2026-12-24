@@ -7,6 +7,8 @@
 # Version 5 adds lockfile mode: one clone at a pinned commit, one package manager command the runner
 # chooses itself (never one the bootstrap carries) to move named packages to named versions in a
 # lockfile, and the lockfile and its manifest reported back (see "Lockfile mode").
+# Version 6 adds five lockfile kinds (uv, Poetry, Pipenv, Cargo, Bundler), each a short list of
+# commands the runner chooses; for those the manifest is put back and only the lockfile returned.
 # The contract it implements is verifier/contract.md; read that first.
 #
 # Trust model in one paragraph: this script holds a read-only token and a one-time
@@ -46,6 +48,11 @@ PATH=$SAFE_PATH
 export PATH
 hash -r
 
+# The lockfile kinds of version 6 call their tools by absolute path, never through a PATH the image or
+# the repository shapes. The same test-only exception as above puts stand-ins in front of those paths.
+LF_TOOL_ROOT=""
+if [ "$EUID" -ne 0 ] && [ "${VERIFIER_ALLOW_UNPRIVILEGED:-0}" = 1 ] && [ -n "${VERIFIER_TEST_TOOL_ROOT:-}" ]; then LF_TOOL_ROOT=$VERIFIER_TEST_TOOL_ROOT; fi
+
 log() { printf '[verifier] %s\n' "$*" >&2; }
 
 # ---------------------------------------------------------------------------
@@ -74,7 +81,7 @@ if [ -n "${VERIFIER_PROXY_URL:-}" ]; then
     exit 2
   fi
 fi
-RUNNER_VERSION=5
+RUNNER_VERSION=6
 
 EXCERPT_FLOOR=400
 RESULT_BUDGET=56000
@@ -1834,6 +1841,11 @@ scan_main() {
 # composer.json, which is the repository's own code run as the unprivileged user, as any command
 # of a run is.
 #
+# The kinds of version 6 (uv, Poetry, Pipenv, Cargo, Bundler) are a list of steps: a command, or the
+# manifest written or put back. Bundler evaluates the Gemfile and Poetry may build the version it was
+# asked for; what else any of these tools would run or build from the repository is refused before
+# it starts (see "Lockfile mode" in verifier/contract.md). Their manifest is never returned.
+#
 # What is trusted afterwards: nothing the tool could have written. The runner reads the two files
 # as the unprivileged user (a link or anything that is not a plain file inside the tree is
 # refused, and root never opens a path the repository named), compares them with copies it took
@@ -1882,6 +1894,11 @@ LF_RE_SEMVER='^[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?([+][0-9A-Za
 LF_RE_COMPOSER_VERSION='^[0-9]+([.][0-9]+){1,3}(-[0-9A-Za-z][0-9A-Za-z.-]*)?([+][0-9A-Za-z][0-9A-Za-z.-]*)?$'
 LF_RE_GO_VERSION='^[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?([+]incompatible)?$'
 LF_RE_PATH='^[A-Za-z0-9._@+~/-]+$'
+LF_RE_PYPI_NAME='^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$'
+LF_RE_PYPI_VERSION='^[0-9]+([.][0-9]+){0,4}([.]post[0-9]+)?$'
+LF_RE_CRATE_NAME='^[A-Za-z][A-Za-z0-9_-]*$'
+LF_RE_GEM_NAME='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+LF_RE_GEM_VERSION='^[0-9]+([.][0-9]+){0,5}$'
 
 LF_ECO=""
 LF_TOOL=""
@@ -1892,8 +1909,15 @@ LF_MANIFEST_BASE=""
 LF_DIR="."
 LF_NAMES=()
 LF_VERSIONS=()
-LF_ARGV=()
-LF_ARGV_AFTER=()
+# The names and versions as the lockfile check compares them (PyPI's spelled one way).
+LF_CHECK_NAMES=()
+LF_CHECK_VERSIONS=()
+# The sections of Pipfile.lock each name was in, by the same index.
+LF_SECTIONS=()
+# The steps of the command: "run <n>" (the argument vector in $OUT/lf-step-<n>, NUL separated),
+# "restore-manifest" or "write-manifest <file>". A command that fails ends the list.
+LF_STEPS=()
+LF_PYTHON=image
 LF_WHY=""
 LF_PATHS_OUT=()
 LF_B64_OUT=()
@@ -1923,6 +1947,11 @@ lockfile_plan() {
     go:go.mod) LF_TOOL=go LF_MANIFEST_BASE=go.sum ;;
     hex:mix.lock) LF_TOOL=mix LF_MANIFEST_BASE=mix.exs ;;
     packagist:composer.lock) LF_TOOL=composer LF_MANIFEST_BASE=composer.json ;;
+    pypi:uv.lock) LF_TOOL=uv LF_MANIFEST_BASE=pyproject.toml ;;
+    pypi:poetry.lock) LF_TOOL=poetry LF_MANIFEST_BASE=pyproject.toml ;;
+    pypi:Pipfile.lock) LF_TOOL=pipenv LF_MANIFEST_BASE=Pipfile ;;
+    crates.io:Cargo.lock) LF_TOOL=cargo LF_MANIFEST_BASE=Cargo.toml ;;
+    rubygems:Gemfile.lock) LF_TOOL=bundler LF_MANIFEST_BASE=Gemfile ;;
     *)
       LF_WHY="the lockfile ${LF_LOCK_BASE:-?} of the ecosystem ${LF_ECO:-?} is not one this runner regenerates"
       return 1
@@ -1936,16 +1965,43 @@ lockfile_plan() {
   return 0
 }
 
+# Whether the tool is one of version 6, whose manifest is never returned.
+lockfile_keeps_manifest() {
+  case "$LF_TOOL" in uv | poetry | pipenv | cargo | bundler) return 0 ;; esac
+  return 1
+}
+
+# lockfile_pypi_name NAME and lockfile_pypi_version VERSION: one spelling for every way PyPI takes
+# the same name (PEP 503) or release (trailing `.0` parts), in REPLY.
+lockfile_pypi_name() {
+  local name=${1,,}
+  name=${name//[_.]/-}
+  while [[ "$name" == *--* ]]; do name=${name//--/-}; done
+  REPLY=$name
+}
+lockfile_pypi_version() {
+  local release=$1 post=""
+  if [[ "$release" == *.post* ]]; then
+    post=.post${release#*.post}
+    release=${release%%.post*}
+  fi
+  while [[ "$release" == *.0 ]]; do release=${release%.0}; done
+  REPLY=$release$post
+}
+
 # lockfile_check_updates ROWS: each row is `name<TAB>version`. Fills LF_NAMES and LF_VERSIONS with
 # the values the tool will be given (a Go version without its `v`), or answers 1 with LF_WHY.
 lockfile_check_updates() {
-  local LC_ALL=C name version seen=" " name_re version_re
-  LF_NAMES=() LF_VERSIONS=()
+  local LC_ALL=C name version seen=" " name_re version_re check_name check_version
+  LF_NAMES=() LF_VERSIONS=() LF_CHECK_NAMES=() LF_CHECK_VERSIONS=()
   case "$LF_TOOL" in
     npm | yarn | pnpm) name_re=$LF_RE_NPM_NAME version_re=$LF_RE_SEMVER ;;
     go) name_re=$LF_RE_GO_NAME version_re=$LF_RE_GO_VERSION ;;
     mix) name_re=$LF_RE_MIX_NAME version_re=$LF_RE_SEMVER ;;
     composer) name_re=$LF_RE_COMPOSER_NAME version_re=$LF_RE_COMPOSER_VERSION ;;
+    uv | poetry | pipenv) name_re=$LF_RE_PYPI_NAME version_re=$LF_RE_PYPI_VERSION ;;
+    cargo) name_re=$LF_RE_CRATE_NAME version_re=$LF_RE_SEMVER ;;
+    bundler) name_re=$LF_RE_GEM_NAME version_re=$LF_RE_GEM_VERSION ;;
   esac
   while IFS=$'\t' read -r name version; do
     if [ "$LF_TOOL" = go ] && [[ "$version" == v* ]]; then version=${version#v}; fi
@@ -1962,20 +2018,206 @@ lockfile_check_updates() {
       LF_WHY="a package version is not an exact version of the ecosystem, so nothing was run"
       return 1
     fi
-    case "$seen" in *" $name "*)
+    check_name=$name check_version=$version
+    case "$LF_TOOL" in
+      uv | poetry | pipenv)
+        lockfile_pypi_name "$name"
+        check_name=$REPLY
+        lockfile_pypi_version "$version"
+        check_version=$REPLY
+        ;;
+    esac
+    case "$seen" in *" $check_name "*)
       LF_WHY="a package is named twice, so nothing was run"
       return 1
       ;;
     esac
-    seen+="$name "
+    seen+="$check_name "
     LF_NAMES+=("$name")
     LF_VERSIONS+=("$version")
+    LF_CHECK_NAMES+=("$check_name")
+    LF_CHECK_VERSIONS+=("$check_version")
   done <<<"$1"
   if [ "${#LF_NAMES[@]}" -lt 1 ] || [ "${#LF_NAMES[@]}" -gt "$LOCKFILE_MAX_UPDATES" ]; then
     LF_WHY="the update list is not 1 to $LOCKFILE_MAX_UPDATES packages"
     return 1
   fi
 }
+
+# Where uv takes a Python from: the releases themselves, which the `setup` credential reaches.
+LF_PYTHON_MIRROR=https://github.com/astral-sh/python-build-standalone/releases/download
+
+# What the Python kinds read of the repository before anything runs, with the image's own Python in
+# isolated mode (nothing of the repository is imported). It prints one of `ok image` (the image's
+# Python will do), `ok X.Y`, or `refuse dynamic|local|python`.
+LF_PY_PREFLIGHT='
+import glob, json, os, re, sys, tomllib
+
+tool, base = sys.argv[1], sys.argv[2]
+
+
+def say(line):
+    print(line)
+    sys.exit(0)
+
+
+def load(name, directory=base):
+    with open(os.path.join(directory, name), "rb") as handle:
+        return tomllib.load(handle)
+
+
+def table(value, *keys):
+    for key in keys:
+        value = value.get(key) if isinstance(value, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
+def version(value):
+    if re.fullmatch(r"3\.[0-9]{1,2}", value) is None:
+        say("refuse python")
+    say("ok " + value)
+
+
+def satisfied(spec):
+    have = tuple(sys.version_info[:3])
+    for clause in spec.split(","):
+        found = re.fullmatch(r"\s*(>=|<=|==|!=|~=|>|<)\s*([0-9]+(?:\.[0-9]+){0,2})(\.\*)?\s*", clause)
+        if found is None:
+            return False
+        op, wanted = found.group(1), tuple(int(x) for x in found.group(2).split("."))
+        full = (wanted + (0, 0, 0))[:3]
+        if op in ("==", "!="):
+            same = have[: len(wanted)] == wanted if found.group(3) else have == full
+            ok = same == (op == "==")
+        elif op == "~=":
+            ok = have >= full and have[: len(wanted) - 1] == wanted[:-1]
+        else:
+            ok = {">=": have >= full, ">": have > full, "<=": have <= full, "<": have < full}[op]
+        if not ok:
+            return False
+    return True
+
+
+def names_somewhere(spec, keys):
+    if isinstance(spec, list):
+        return any(names_somewhere(entry, keys) for entry in spec)
+    return isinstance(spec, dict) and bool(keys & set(spec))
+
+
+if tool == "uv":
+    # uv builds the project and its workspace members to read a version or dependencies they compute,
+    # whatever --no-build says: that would run their build backend.
+    manifest = load("pyproject.toml")
+    workspace = table(manifest, "tool", "uv", "workspace")
+
+    def expand(key):
+        patterns = workspace.get(key) or []
+        return {os.path.normpath(path) for pattern in patterns for path in glob.glob(os.path.join(glob.escape(base), pattern), recursive=True)}
+
+    for directory in [base] + sorted(expand("members") - expand("exclude")):
+        if not os.path.isfile(os.path.join(directory, "pyproject.toml")):
+            continue
+        dynamic = table(load("pyproject.toml", directory), "project").get("dynamic", [])
+        if not isinstance(dynamic, list) or {"version", "dependencies", "optional-dependencies"} & {x for x in dynamic if isinstance(x, str)}:
+            say("refuse dynamic")
+    with open(os.path.join(base, "uv.lock"), "rb") as handle:
+        head = handle.read(4096).decode("utf-8", "replace")
+    found = re.search(r"(?m)^requires-python = \"([^\"]*)\"", head)
+    spec = found.group(1) if found else table(manifest, "project").get("requires-python")
+    if not isinstance(spec, str) or satisfied(spec):
+        say("ok image")
+    for clause in spec.split(","):
+        lower = re.match(r"\s*(>=|==|~=|>)\s*([0-9]+)(?:\.([0-9]+))?", clause)
+        if lower:
+            version(lower.group(2) + "." + (lower.group(3) or "0"))
+    say("ok image")
+
+if tool == "poetry":
+    manifest = load("pyproject.toml")
+    groups = [table(manifest, "project", "optional-dependencies"), table(manifest, "dependency-groups")]
+    strings = [table(manifest, "project").get("dependencies")] + [value for group in groups for value in group.values()]
+    for entry in (item for value in strings if isinstance(value, list) for item in value):
+        if isinstance(entry, str) and re.match(r"\s*[A-Za-z0-9][A-Za-z0-9._-]*\s*(\[[^\]]*\])?\s*@", entry):
+            say("refuse local")
+    poetry = table(manifest, "tool", "poetry")
+    tables = [table(poetry, "dependencies"), table(poetry, "dev-dependencies")]
+    tables += [table(group, "dependencies") for group in table(poetry, "group").values()]
+    if any(names_somewhere(spec, {"path", "file", "git", "url"}) for entry in tables for spec in entry.values()):
+        say("refuse local")
+    asked = table(load("poetry.lock"), "metadata").get("python-versions")
+    found = re.search(r"[0-9]+\.[0-9]+", asked) if isinstance(asked, str) else None
+    if found is None:
+        say("ok image")
+    version(found.group(0))
+
+if tool == "pipenv":
+    # PIP_ONLY_BINARY does not stop pipenv building a package named by a directory, a file or a repository.
+    for name, entry in load("Pipfile").items():
+        if name in ("source", "requires", "scripts", "pipenv") or not isinstance(entry, dict):
+            continue
+        if any(names_somewhere(spec, {"path", "file", "git", "hg", "svn", "bzr"}) for spec in entry.values()):
+            say("refuse local")
+    with open(os.path.join(base, "Pipfile.lock"), "rb") as handle:
+        requires = table(json.load(handle), "_meta", "requires")
+    asked = requires.get("python_version")
+    if asked is None:
+        full = requires.get("python_full_version")
+        found = re.match(r"[0-9]+\.[0-9]+", full) if isinstance(full, str) else None
+        asked = found.group(0) if found else None
+    if asked is None or asked == "*":
+        say("ok image")
+    version(asked if isinstance(asked, str) else "")
+'
+
+# lockfile_preflight: runs the program above and sets LF_PYTHON, or answers 1 with LF_WHY.
+lockfile_preflight() {
+  local rc code="" value=""
+  : >"$OUT/preflight"
+  OP_STDOUT="$OUT/preflight" sandbox_op "$LF_TOOL_ROOT/usr/local/bin/python3" -I -c "$LF_PY_PREFLIGHT" "$LF_TOOL" "$LF_DIR"
+  rc=$?
+  OP_STDOUT=/dev/null
+  if [ "$rc" -eq 0 ]; then read -r code value <"$OUT/preflight"; fi
+  case "$code" in
+    ok)
+      LF_PYTHON=$value
+      [ "$value" = image ] || [[ "$value" =~ ^3[.][0-9]{1,2}$ ]] || { LF_WHY="the project's files could not be read, so nothing was run"; return 1; }
+      return 0
+      ;;
+    refuse)
+      case "$value" in
+        dynamic) LF_WHY="a project in this repository computes its version or dependencies when it is built, and reading it would run its code, so nothing was run" ;;
+        local) LF_WHY="a dependency of this project is a directory, file or repository that would be built, which runs its code, so nothing was run" ;;
+        *) LF_WHY="the Python version this project asks for is not one this runner uses, so nothing was run" ;;
+      esac
+      return 1
+      ;;
+  esac
+  LF_WHY="the project's files could not be read, so nothing was run"
+  return 1
+}
+
+# Of the copies Cargo.lock holds of a wanted crate, those on the target's breaking line (the same
+# major, or for 0.x the same minor) that are lower than the target, as `name@old<TAB>target`.
+LF_AWK_CARGO_OLD='
+function core(v) { sub(/[+].*$/, "", v); sub(/-.*$/, "", v); return v }
+function pre(v) { sub(/[+].*$/, "", v); return index(v, "-") ? substr(v, index(v, "-") + 1) : "" }
+function line(v,   p) { split(core(v), p, "."); return (p[1] + 0 > 0) ? "M" (p[1] + 0) : "m" (p[2] + 0) }
+function lower(a, b,   x, y, i, m, n) {
+  split(core(a), x, "."); split(core(b), y, ".")
+  for (i = 1; i <= 3; i++) if (x[i] + 0 != y[i] + 0) return x[i] + 0 < y[i] + 0
+  m = pre(a); n = pre(b)
+  if (m == "") return 0
+  return n == "" || ("x" m) < ("x" n)
+}
+$1 == "W" { want[$2] = $3; next }
+{
+  at = index($0, "@")
+  if (at < 2) next
+  name = substr($0, 1, at - 1); v = substr($0, at + 1)
+  if (!(name in want) || v !~ /^[0-9A-Za-z.+-]+$/) next
+  if (line(v) != line(want[name]) || !lower(v, want[name]) || seen[name, v]++) next
+  print name "@" v "\t" want[name]
+}'
 
 # lockfile_env: what the tool is given on top of the image's own lines, in MODE_ENV. Install and
 # lifecycle scripts are switched off here by environment as well as by flag, because a tool reads
@@ -2001,15 +2243,52 @@ lockfile_env() {
       ;;
     go) MODE_ENV=(GOTOOLCHAIN=local "GOFLAGS=-buildvcs=false -mod=mod" GOWORK=off) ;;
     composer) MODE_ENV=(COMPOSER_NO_INTERACTION=1 COMPOSER_NO_AUDIT=1 COMPOSER_NO_PLUGINS=1) ;;
+    uv)
+      # A project environment of the runner's own: a committed .venv holds a "python" uv would run.
+      MODE_ENV=("UV_PYTHON_INSTALL_MIRROR=$LF_PYTHON_MIRROR" "UV_PROJECT_ENVIRONMENT=$SANDBOX_HOME/uv-env"
+        UV_KEYRING_PROVIDER=disabled UV_NO_PROGRESS=1)
+      ;;
+    poetry)
+      MODE_ENV=("UV_PYTHON_INSTALL_MIRROR=$LF_PYTHON_MIRROR" "VIRTUAL_ENV=$SANDBOX_HOME/lockenv"
+        POETRY_KEYRING_ENABLED=false POETRY_NO_INTERACTION=1)
+      ;;
+    pipenv)
+      # The repository's .env is not loaded: it could set PYTHONPATH or name the Python pipenv runs.
+      MODE_ENV=("UV_PYTHON_INSTALL_MIRROR=$LF_PYTHON_MIRROR" "VIRTUAL_ENV=$SANDBOX_HOME/lockenv"
+        PIP_ONLY_BINARY=:all: PIPENV_DONT_LOAD_ENV=1 PIPENV_IGNORE_VIRTUALENVS=0 PIPENV_YES=1 PIPENV_NOSPIN=1)
+      ;;
+    cargo)
+      # A `.cargo/config.toml` can name its own rustc; the command also runs outside the repository.
+      MODE_ENV=("RUSTC=$LF_TOOL_ROOT/opt/rust/bin/rustc" RUSTC_WRAPPER= RUSTC_WORKSPACE_WRAPPER=)
+      ;;
+    bundler)
+      local i pins=""
+      for i in "${!LF_NAMES[@]}"; do pins+="${pins:+,}${LF_NAMES[$i]}=${LF_VERSIONS[$i]}"; done
+      MODE_ENV=(BUNDLE_VERSION=system "BUNDLE_APP_CONFIG=$SANDBOX_HOME/bundle-config" BUNDLE_GEMFILE=Gemfile
+        BUNDLE_PLUGINS=false BUNDLE_FROZEN=false BUNDLE_DEPLOYMENT=false "LF_PINS=$pins")
+      ;;
   esac
 }
 
-# lockfile_command: LF_ARGV (and LF_ARGV_AFTER, a second command that runs only when the first
-# passed) for the tool, from LF_NAMES and LF_VERSIONS, which have been checked. The yarn flavour is
-# read from the lockfile as it was cloned ($OUT/lock-before).
+# lockfile_step ARGV...: one more command of the list.
+lockfile_step() {
+  local n=${#LF_STEPS[@]}
+  printf '%s\0' "$@" >"$OUT/lf-step-$n"
+  LF_STEPS+=("run $n")
+}
+
+# What Bundler is made to read besides the Gemfile, once: constant text, the names and versions come
+# from the environment (LF_PINS).
+LF_GEMFILE_SNIPPET='pins = ENV.fetch("LF_PINS").split(",").to_h { |pin| pin.split("=", 2) }
+dependencies.reject! { |dependency| pins.key?(dependency.name) }
+pins.each { |name, version| gem name, "= #{version}" }'
+
+# lockfile_command: LF_STEPS for the tool, from LF_NAMES and LF_VERSIONS, which have been checked.
+# What depends on the lockfile (the yarn flavour, Poetry's generation, Pipenv's sections, Cargo's
+# copies) is read from it as it was cloned ($OUT/lock-before).
 lockfile_command() {
   local i specs=() names=() run=()
-  LF_ARGV=() LF_ARGV_AFTER=()
+  LF_STEPS=()
   for i in "${!LF_NAMES[@]}"; do names+=("${LF_NAMES[$i]}"); done
   if [ "$LF_DIR" != . ]; then run=(env "--chdir=$LF_DIR"); fi
   case "$LF_TOOL" in
@@ -2022,7 +2301,7 @@ lockfile_command() {
       # after it, which the check at the end reports.
       local indirect=()
       for i in "${!LF_NAMES[@]}"; do specs+=("${LF_NAMES[$i]}@${LF_VERSIONS[$i]}"); done
-      LF_ARGV=("${run[@]}" npm install --package-lock-only --ignore-scripts --no-audit --no-fund -- "${specs[@]}")
+      lockfile_step "${run[@]}" npm install --package-lock-only --ignore-scripts --no-audit --no-fund -- "${specs[@]}"
       if jq -e 'type == "object"' "$OUT/manifest-before" >/dev/null 2>&1; then
         for i in "${!LF_NAMES[@]}"; do
           # The manifest's own: a name in any table that declares a dependency of the project. An uninstall
@@ -2034,20 +2313,20 @@ lockfile_command() {
           fi
         done
         if [ "${#indirect[@]}" -gt 0 ]; then
-          LF_ARGV_AFTER=("${run[@]}" npm uninstall --package-lock-only --ignore-scripts --no-audit --no-fund -- "${indirect[@]}")
+          lockfile_step "${run[@]}" npm uninstall --package-lock-only --ignore-scripts --no-audit --no-fund -- "${indirect[@]}"
         fi
       fi
       ;;
     pnpm)
       for i in "${!LF_NAMES[@]}"; do specs+=("${LF_NAMES[$i]}@${LF_VERSIONS[$i]}"); done
-      LF_ARGV=("${run[@]}" pnpm update --lockfile-only --ignore-scripts --ignore-pnpmfile -- "${specs[@]}")
+      lockfile_step "${run[@]}" pnpm update --lockfile-only --ignore-scripts --ignore-pnpmfile -- "${specs[@]}"
       ;;
     yarn)
       for i in "${!LF_NAMES[@]}"; do specs+=("${LF_NAMES[$i]}@${LF_VERSIONS[$i]}"); done
       if grep -q '^__metadata:' "$OUT/lock-before"; then
-        LF_ARGV=("${run[@]}" yarn up --recursive --mode=update-lockfile -- "${specs[@]}")
+        lockfile_step "${run[@]}" yarn up --recursive --mode=update-lockfile -- "${specs[@]}"
       elif grep -q '^# yarn lockfile v1' "$OUT/lock-before"; then
-        LF_ARGV=("${run[@]}" yarn upgrade --ignore-scripts --ignore-engines --non-interactive --no-progress -- "${specs[@]}")
+        lockfile_step "${run[@]}" yarn upgrade --ignore-scripts --ignore-engines --non-interactive --no-progress -- "${specs[@]}"
       else
         LF_WHY="the yarn.lock is neither a Yarn 1 nor a Yarn Berry lockfile"
         return 1
@@ -2055,19 +2334,121 @@ lockfile_command() {
       ;;
     go)
       for i in "${!LF_NAMES[@]}"; do specs+=("${LF_NAMES[$i]}@v${LF_VERSIONS[$i]}"); done
-      LF_ARGV=("${run[@]}" go get -- "${specs[@]}")
-      LF_ARGV_AFTER=("${run[@]}" go mod tidy)
+      lockfile_step "${run[@]}" go get -- "${specs[@]}"
+      lockfile_step "${run[@]}" go mod tidy
       ;;
     mix)
-      LF_ARGV=("${run[@]}" mix deps.update -- "${names[@]}")
+      lockfile_step "${run[@]}" mix deps.update -- "${names[@]}"
       ;;
     composer)
       local withs=()
       for i in "${!LF_NAMES[@]}"; do withs+=(--with "${LF_NAMES[$i]}:${LF_VERSIONS[$i]}"); done
-      LF_ARGV=("${run[@]}" composer update --no-scripts --no-plugins --no-install --no-interaction
-        --no-progress --ignore-platform-reqs --with-dependencies "${withs[@]}" -- "${names[@]}")
+      lockfile_step "${run[@]}" composer update --no-scripts --no-plugins --no-install --no-interaction \
+        --no-progress --ignore-platform-reqs --with-dependencies "${withs[@]}" -- "${names[@]}"
+      ;;
+    uv | poetry | pipenv) lockfile_command_python ;;
+    cargo) lockfile_command_cargo ;;
+    bundler)
+      local bundle=$LF_TOOL_ROOT/usr/local/bin/bundle
+      {
+        cat "$OUT/manifest-before"
+        if [ -n "$(tail -c 1 "$OUT/manifest-before")" ]; then printf '\n'; fi
+        printf '%s\n' "$LF_GEMFILE_SNIPPET"
+      } >"$OUT/manifest-pinned"
+      LF_STEPS+=("write-manifest $OUT/manifest-pinned")
+      lockfile_step "${run[@]}" "$bundle" lock --update "${names[@]}" --conservative
+      LF_STEPS+=(restore-manifest)
+      lockfile_step "${run[@]}" "$bundle" lock
       ;;
   esac
+}
+
+lockfile_command_python() {
+  local i pins=() specs=() default=() develop=() sections rc python
+  local uv=$LF_TOOL_ROOT/opt/lock-tools/bin/uv poetry=$LF_TOOL_ROOT/opt/lock-tools/bin/poetry
+  local pipenv=$LF_TOOL_ROOT/opt/lock-tools/bin/pipenv image_python=$LF_TOOL_ROOT/usr/local/bin/python3
+  local run=(env)
+  if [ "$LF_DIR" != . ]; then run=(env "--chdir=$LF_DIR"); fi
+  # What makes a Python is run from outside the repository, so that none of its configuration is read.
+  local outside=(env "--chdir=$SANDBOX_HOME")
+  if [ "$LF_TOOL" = poetry ] && ! grep -q '^# This file is automatically @generated by Poetry 2[.]' "$OUT/lock-before"; then
+    LF_WHY="this poetry.lock was not written by Poetry 2, so it was left as it is"
+    return 1
+  fi
+  lockfile_preflight || return 1
+  if [ "$LF_PYTHON" = image ]; then python=$image_python; else python=$LF_PYTHON; fi
+  for i in "${!LF_NAMES[@]}"; do specs+=("${LF_NAMES[$i]}==${LF_VERSIONS[$i]}"); done
+  if [ "$LF_TOOL" = uv ]; then
+    for i in "${!specs[@]}"; do pins+=(--upgrade-package "${specs[$i]}"); done
+    if [ "$LF_PYTHON" != image ]; then lockfile_step "${outside[@]}" "$uv" python install "$LF_PYTHON"; fi
+    # Named, so that neither a .python-version (which may name a program) nor anything else picks it.
+    MODE_ENV+=("UV_PYTHON=$python")
+    use_step_env setup
+    lockfile_step "${run[@]}" UV_PYTHON_DOWNLOADS=never "$uv" lock --no-build "${pins[@]}"
+    return 0
+  fi
+  if [ "$LF_TOOL" = pipenv ]; then
+    lockfile_set "$OUT/lock-before"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+      LF_WHY="Pipfile.lock could not be read, so nothing was run"
+      return 1
+    fi
+    LF_SECTIONS=()
+    for i in "${!LF_NAMES[@]}"; do
+      sections=""
+      if grep -q "^default:${LF_CHECK_NAMES[$i]}@" "$OUT/lock-set"; then
+        sections=default
+        default+=("${specs[$i]}")
+      fi
+      if grep -q "^develop:${LF_CHECK_NAMES[$i]}@" "$OUT/lock-set"; then
+        sections+=" develop"
+        develop+=("${specs[$i]}")
+      fi
+      if [ -z "$sections" ]; then
+        LF_WHY="a package is in neither the default nor the develop section of Pipfile.lock, so nothing was run"
+        return 1
+      fi
+      LF_SECTIONS+=("$sections")
+    done
+  fi
+  lockfile_step "${outside[@]}" "$uv" venv --seed --python "$python" "$SANDBOX_HOME/lockenv"
+  if [ "$LF_TOOL" = poetry ]; then
+    lockfile_step "${run[@]}" "$poetry" add --lock --no-interaction --no-plugins -- "${specs[@]}"
+    LF_STEPS+=(restore-manifest)
+    lockfile_step "${run[@]}" "$poetry" lock --no-interaction --no-plugins
+    return 0
+  fi
+  if [ "${#default[@]}" -gt 0 ]; then lockfile_step "${run[@]}" "$pipenv" upgrade "${default[@]}"; fi
+  if [ "${#develop[@]}" -gt 0 ]; then lockfile_step "${run[@]}" "$pipenv" upgrade --dev "${develop[@]}"; fi
+  LF_STEPS+=(restore-manifest)
+}
+
+# `cargo update` moves one locked copy at a time, and a bare name is ambiguous when a crate is locked
+# twice. It is started outside the repository: cargo reads the configuration of the directory it is
+# started in, and a repository's can name a credential program (or a rustc) that it then runs.
+lockfile_command_cargo() {
+  local i rc spec target prefix="" cargo=$LF_TOOL_ROOT/opt/rust/bin/cargo
+  if [ "$LF_DIR" != . ]; then prefix=$LF_DIR/; fi
+  lockfile_set "$OUT/lock-before"
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    {
+      for i in "${!LF_NAMES[@]}"; do printf 'W\t%s\t%s\n' "${LF_NAMES[$i]}" "${LF_VERSIONS[$i]}"; done
+      cat "$OUT/lock-set"
+    } >"$OUT/cargo-in"
+    OP_STDIN="$OUT/cargo-in" OP_STDOUT="$OUT/cargo-old" sandbox_op awk -F '\t' "$LF_AWK_CARGO_OLD"
+    rc=$?
+    OP_STDIN=/dev/null
+    OP_STDOUT=/dev/null
+  fi
+  if [ "$rc" -ne 0 ]; then
+    LF_WHY="Cargo.lock could not be read, so nothing was run"
+    return 1
+  fi
+  while IFS=$'\t' read -r spec target; do
+    lockfile_step env "--chdir=$SANDBOX_HOME" "$cargo" update --manifest-path "$REPO/${prefix}Cargo.toml" "$spec" --precise "$target"
+  done <"$OUT/cargo-old"
 }
 
 # What a lockfile lists, as one `name@version` per line in $OUT/lock-set, built in ONE pass over
@@ -2165,6 +2546,63 @@ LF_JQ_COMPOSER='
   [(.packages // [])[], (.["packages-dev"] // [])[]]
   | .[] | select((.name | type) == "string" and (.version | type) == "string" and ((.name + .version) | test("[\n\r]") | not))
   | "\(.name)@\(.version | ltrimstr("v"))"'
+# The `[[package]]` tables of uv.lock, poetry.lock and Cargo.lock: the first `name` and `version` of
+# each, before any table of its own. With pypi=1 both are spelled one way.
+LF_AWK_TOML_PACKAGES='
+function value(line) {
+  if (length(line) > 600) line = substr(line, 1, 600)
+  sub(/^[a-z]+ = "/, "", line)
+  sub(/".*$/, "", line)
+  return line
+}
+function release(v,   p, post) {
+  p = index(v, ".post")
+  if (p > 0) { post = substr(v, p); v = substr(v, 1, p - 1) }
+  while (v ~ /[.]0$/) sub(/[.]0$/, "", v)
+  return v post
+}
+{ sub(/\r$/, "") }
+/^\[\[package\]\]/ { name = ""; version = ""; inside = 1; next }
+/^\[/ { inside = 0; next }
+inside && /^name = "/ && name == "" { name = value($0) }
+inside && /^version = "/ && version == "" { version = value($0) }
+inside && name != "" && version != "" {
+  if (pypi) { name = tolower(name); gsub(/[-_.]+/, "-", name); version = release(version) }
+  print name "@" version
+  inside = 0
+}'
+LF_JQ_PIPFILE='
+  def name: ascii_downcase | gsub("[-_.]+"; "-");
+  def release: split(".post") as $p | ($p[0] | sub("(\\.0)+$"; "")) + (if ($p | length) > 1 then ".post" + $p[1] else "" end);
+  ("default", "develop") as $section
+  | (.[$section] // {}) | to_entries[]
+  | select((.value.version | type) == "string" and (.value.version | startswith("==")) and ((.key + .value.version) | test("[\n\r]") | not))
+  | "\(.key | name)@\(.value.version | ltrimstr("==") | release)" as $entry
+  | $entry, "\($section):\($entry)"'
+# The `name (version)` lines of the GEM sections of Gemfile.lock, without a platform suffix.
+LF_AWK_GEMS='
+{ sub(/\r$/, "") }
+/^[^ ]/ { gem = ($0 == "GEM"); next }
+gem && length($0) <= 600 && /^    [^ (]+ [(][^)]*[)]$/ {
+  name = $1; v = $2
+  gsub(/[()]/, "", v)
+  sub(/-.*$/, "", v)
+  print name "@" v
+}'
+# Gemfile.lock as the command left it, with the "RUBY VERSION" and "BUNDLED WITH" sections of the
+# lock as it was (Bundler writes its own). Reads the old lock, a marker line, the new one.
+LF_AWK_GEM_SECTIONS='
+{ plain = $0; sub(/\r$/, "", plain) }
+plain == "\001LF-NEW" { part = 2; keep = 0; next }
+plain == "RUBY VERSION" || plain == "BUNDLED WITH" {
+  if (part == 2) { skip = 1; held = "" } else { keep = 1; old = old "\n" $0 "\n" }
+  next
+}
+part != 2 { if (keep) { if (plain == "") keep = 0; else old = old $0 "\n" } next }
+skip { if (plain == "") skip = 0; next }
+plain == "" { held = held $0 "\n"; next }
+{ printf "%s%s\n", held, $0; held = "" }
+END { printf "%s", old }'
 
 # lockfile_set FILE: $OUT/lock-set from the file that names the versions (the lockfile, or go.sum
 # for Go). Answers 0, 124 (the run's clock ran out) or another status (it could not be read).
@@ -2178,6 +2616,10 @@ lockfile_set() {
     pnpm-lock.yaml) set -- awk "$LF_AWK_PNPM" ;;
     go.mod) set -- awk "$LF_AWK_GO_SUM" ;;
     mix.lock) set -- awk "$LF_AWK_MIX" ;;
+    uv.lock | poetry.lock) set -- awk -v pypi=1 "$LF_AWK_TOML_PACKAGES" ;;
+    Cargo.lock) set -- awk -v pypi=0 "$LF_AWK_TOML_PACKAGES" ;;
+    Pipfile.lock) set -- jq -r "$LF_JQ_PIPFILE" ;;
+    Gemfile.lock) set -- awk "$LF_AWK_GEMS" ;;
     *) return 1 ;;
   esac
   OP_STDIN="$file" OP_STDOUT="$OUT/lock-set" sandbox_op "$BASH" -c 'ulimit -f "$0"; exec "$@"' "$LOCKFILE_SET_LIMIT_KB" "$@"
@@ -2209,6 +2651,58 @@ lockfile_read() {
   OP_STDOUT="$2" sandbox_op "$BASH" -c "$LOCKFILE_READ_SCRIPT" bash "$1" "$LOCKFILE_MAX_FILE_BYTES"
   rc=$?
   OP_STDOUT=/dev/null
+  return "$rc"
+}
+
+LOCKFILE_WRITE_SCRIPT='
+here=$(realpath -e .) || exit 1
+path=$1
+case "$path" in */*) directory=$here/${path%/*} ;; *) directory=$here ;; esac
+[ "$(realpath -e -- "$directory" 2>/dev/null)" = "$directory" ] || exit 3
+[ ! -d "$path" ] || exit 3
+rm -f -- "$path" || exit 1
+set -C
+exec cat >"$path"
+'
+
+# lockfile_write PATH FILE: PATH of the tree becomes a new file with the content of FILE, written by
+# the unprivileged user (a link a command left there is replaced, never followed).
+lockfile_write() {
+  local rc
+  OP_STDIN="$2" sandbox_op "$BASH" -c "$LOCKFILE_WRITE_SCRIPT" bash "$1"
+  rc=$?
+  OP_STDIN=/dev/null
+  return "$rc"
+}
+
+# lockfile_restore_manifest: the manifest as the commit has it.
+lockfile_restore_manifest() { lockfile_write "$LF_MANIFEST" "$OUT/manifest-before"; }
+
+# lockfile_restore_parts: what of the old lockfile Pipenv and Bundler rewrite is put back into
+# $OUT/lock-after: Pipenv's `_meta` (whose hash is of the Pipfile as it was) and Bundler's two
+# trailing sections. Answers 0, or the status of the program that failed.
+lockfile_restore_parts() {
+  local rc
+  case "$LF_TOOL" in
+    pipenv)
+      cat "$OUT/lock-before" "$OUT/lock-after" >"$OUT/lock-both"
+      set -- jq --indent 4 -s 'if length == 2 then .[0]._meta as $meta | .[1] | ._meta = $meta else error("not one document each") end'
+      ;;
+    bundler)
+      {
+        cat "$OUT/lock-before"
+        printf '\n\001LF-NEW\n'
+        cat "$OUT/lock-after"
+      } >"$OUT/lock-both"
+      set -- awk "$LF_AWK_GEM_SECTIONS"
+      ;;
+    *) return 0 ;;
+  esac
+  OP_STDIN="$OUT/lock-both" OP_STDOUT="$OUT/lock-restored" sandbox_op "$@"
+  rc=$?
+  OP_STDIN=/dev/null
+  OP_STDOUT=/dev/null
+  if [ "$rc" -eq 0 ]; then mv "$OUT/lock-restored" "$OUT/lock-after"; fi
   return "$rc"
 }
 
@@ -2315,13 +2809,43 @@ lockfile_text_ok() {
   return 0
 }
 
-# lockfile_constraint_hint: for Mix, the one reason a requested version is not reached.
+# lockfile_constraint_hint: the usual reason a requested version is not reached.
 lockfile_constraint_hint() {
-  if [ "$LF_TOOL" = mix ]; then printf '; the version constraint in mix.exs may not allow it'; fi
+  case "$LF_TOOL" in
+    mix) printf '; the version constraint in mix.exs may not allow it' ;;
+    uv | pipenv) printf '; the version constraint in %s may not allow it, or a package has no wheel' "$LF_MANIFEST_BASE" ;;
+    poetry | cargo | bundler) printf '; the version constraint in %s may not allow it' "$LF_MANIFEST_BASE" ;;
+  esac
+}
+
+LOCKFILE_RESTORE_SENTENCE="the manifest could not be put back, so the result was not used"
+
+# lockfile_run_steps: the list, in order, until a command fails. What the list would have put back
+# after a command that failed is put back all the same.
+lockfile_run_steps() {
+  local step
+  LAST_STATUS=pass LAST_RC=0 LAST_EXCERPT="" LAST_LIMIT=""
+  for step in "${LF_STEPS[@]}"; do
+    case "$step" in
+      "run "*)
+        [ "$LAST_STATUS" = pass ] || continue
+        mapfile -d '' -t STEP_ARGV <"$OUT/lf-step-${step#run }"
+        run_step lockfile "" "" no no
+        STEP_ARGV=()
+        ;;
+      restore-manifest)
+        if ! lockfile_restore_manifest && [ "$LAST_STATUS" = pass ]; then lockfile_failed "$LOCKFILE_RESTORE_SENTENCE"; fi
+        ;;
+      "write-manifest "*)
+        [ "$LAST_STATUS" = pass ] || continue
+        if ! lockfile_write "$LF_MANIFEST" "${step#write-manifest }"; then lockfile_failed "the manifest could not be written, so nothing was run"; fi
+        ;;
+    esac
+  done
 }
 
 lockfile_main() {
-  local result_url wall_clock rows rc i name path after entry xy bad="" count verified
+  local result_url wall_clock rows rc i name path after entry xy bad="" count verified section hint
   local lock_changed=no manifest_changed=no
   json_string "$BOOTSTRAP_FILE" '.result_url'
   result_url=$REPLY
@@ -2401,14 +2925,7 @@ lockfile_main() {
   done
   if ! lockfile_command; then lockfile_refuse "$LF_WHY"; fi
 
-  STEP_ARGV=("${LF_ARGV[@]}")
-  run_step lockfile "" "" no no
-  STEP_ARGV=()
-  if [ "$LAST_STATUS" = pass ] && [ "${#LF_ARGV_AFTER[@]}" -gt 0 ]; then
-    STEP_ARGV=("${LF_ARGV_AFTER[@]}")
-    run_step lockfile "" "" no no
-    STEP_ARGV=()
-  fi
+  lockfile_run_steps
   case "$LAST_STATUS" in
     timeout) lockfile_failed "the command ran out of time: it was cut off by the run's clock" ;;
     limit)
@@ -2417,7 +2934,11 @@ lockfile_main() {
       ;;
   esac
   if [ "$LAST_RC" = 127 ]; then lockfile_failed "the package manager is not installed in this image, so nothing was changed"; fi
-  if [ "$LAST_RC" != 0 ]; then lockfile_failed "the command failed (exit $LAST_RC): $LAST_EXCERPT"; fi
+  if [ "$LAST_RC" != 0 ]; then
+    hint=""
+    if lockfile_keeps_manifest; then hint=$(lockfile_constraint_hint); fi
+    lockfile_failed "the command failed (exit $LAST_RC): $LAST_EXCERPT$hint"
+  fi
 
   # No other tracked file may differ from the commit. The index is rebuilt from the pinned commit
   # first, so a flag the tool set on a path (assume-unchanged, skip-worktree) hides nothing.
@@ -2462,6 +2983,11 @@ lockfile_main() {
     esac
   done
 
+  if lockfile_keeps_manifest; then
+    if ! cmp -s "$OUT/manifest-before" "$OUT/manifest-after"; then lockfile_failed "$LOCKFILE_RESTORE_SENTENCE"; fi
+    if ! lockfile_restore_parts; then lockfile_failed "the lockfile the command left could not be read for the check"; fi
+  fi
+
   # Every package asked for must be in the lockfile at the version asked for, whatever the tool said.
   # The versions Go names are in go.sum (the file beside go.mod), the others' in the lockfile itself.
   # One pass builds the set (a program of the unprivileged user, cut off by the run's clock) and each
@@ -2477,8 +3003,16 @@ lockfile_main() {
   esac
   for i in "${!LF_NAMES[@]}"; do
     if [ "$SECONDS" -ge "$DEADLINE" ]; then lockfile_failed "$LOCKFILE_CLOCK_SENTENCE"; fi
-    if ! lockfile_names "${LF_NAMES[$i]}" "${LF_VERSIONS[$i]}"; then
+    if ! lockfile_names "${LF_CHECK_NAMES[$i]}" "${LF_CHECK_VERSIONS[$i]}"; then
       lockfile_failed "the lockfile does not list ${LF_NAMES[$i]} at ${LF_VERSIONS[$i]} after the command$(lockfile_constraint_hint)"
+    fi
+    # A Pipenv package in both sections has to be at the version in both.
+    if [ "$LF_TOOL" = pipenv ]; then
+      for section in ${LF_SECTIONS[$i]}; do
+        if ! lockfile_names "$section:${LF_CHECK_NAMES[$i]}" "${LF_CHECK_VERSIONS[$i]}"; then
+          lockfile_failed "the lockfile does not list ${LF_NAMES[$i]} at ${LF_VERSIONS[$i]} after the command$(lockfile_constraint_hint)"
+        fi
+      done
     fi
   done
 
