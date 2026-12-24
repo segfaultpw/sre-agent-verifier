@@ -853,13 +853,16 @@ no clone token and the `setup` credential only.
   `mix.exs`. The repository's `.bundle/config` is not read and `plugin` lines install nothing.
 * **Poetry can build a source distribution** to read its metadata: for any package it has to read that has
   neither a wheel nor metadata served by the index, the requested ones and transitive ones alike, and from a
-  `[[tool.poetry.source]]` the repository chooses. That runs the package's build script. These sources are not
+  `[[tool.poetry.source]]` the repository chooses, and any directory, file or repository that a package's
+  metadata names. That runs the package's build script. These sources are not
   refused. `--no-plugins` stops `requires-plugins`, and a dependency of the project itself named by a
   directory, a file or a repository is refused before Poetry starts.
 * **uv**: nothing known after the refusals below. `--no-build` stops every source distribution, direct or
   transitive.
-* **Pipenv**: nothing known after the refusals below. `PIP_ONLY_BINARY=:all:` stops source distributions from
-  an index, direct or transitive.
+* **Pipenv**: nothing known after the refusals below, on one assumption. `PIP_ONLY_BINARY=:all:` stops source
+  distributions from an index, direct or transitive, but not a directory, file or repository that a package's
+  metadata names (`Requires-Dist: name @ file://...`), and Pipenv builds that. So the only index is PyPI, and
+  the assumption is that **PyPI does not accept uploads whose metadata carries direct references**.
 * **Cargo**: nothing known. `cargo update` reads the index and builds no crate.
 
 "Nothing known" rests on the refusals and on tests with the real tools (`tests/test_lockfile_real_tools.py`),
@@ -878,27 +881,25 @@ What is closed:
   with a `name`, a `version` and a `dependencies` list, no `[tool.poetry]` table, and every requirement (in
   `dependencies`, `optional-dependencies`, `dependency-groups`, `dev-dependencies`,
   `constraint-dependencies` and `override-dependencies`) a plain name, extras, version specifiers and marker.
-  A `dynamic` that lists `version`, `dependencies` or `optional-dependencies` is refused with "a project in
-  this repository computes its version or dependencies when it is built, and reading it would run its code,
-  so nothing was run"; any other `dynamic`, and everything else here, with "a project in this repository does
-  not state its name, version and dependencies plainly, so reading it could run its code, and nothing was
-  run". A workspace root with no `[project]` table is refused too.
+  A `dynamic` that lists `version`, `dependencies` or `optional-dependencies` is refused as one that computes
+  them; any other `dynamic`, and everything else here, as one that does not state them plainly. A workspace
+  root with no `[project]` table is refused too.
 * Members are found with hidden directories included, and `exclude` is not applied: every directory a
-  `members` pattern matches is checked. A pattern with anything but letters, digits and `._@+~/*?-` is
-  refused ("the uv workspace members are written in a way this runner does not follow, so nothing was run").
+  `members` pattern matches is checked. No symlink is followed: a symlinked directory that a pattern matches
+  or that a `**` would walk is refused. So are a pattern with anything but letters, digits and `._@+~/*?-`, one
+  that leads out of the repository, more than 200 matched directories and a walk of more than 100,000 entries
+  (the members sentence below).
 * uv takes in the workspace of a directory above the lockfile: a `pyproject.toml` with a
   `[tool.uv.workspace]` table anywhere between the lockfile's directory and the root of the repository is
-  refused ("a directory above the lockfile is a uv workspace, which would read projects this runner has not
-  checked, so nothing was run").
+  refused (the parent sentence below).
 * A `[tool.uv.sources]` entry may hold only `index`, `workspace`, `marker`, `extra` and `group`. A `path`,
-  `git`, `url` or `editable` source, and a `name @ reference` requirement, are refused ("a dependency of this
-  project is a directory, file or repository that would be built, which runs its code, so nothing was run").
+  `git`, `url` or `editable` source, and a `name @ reference` requirement, are refused (the local sentence
+  below).
   uv 0.14.0 was seen to refuse to build a path or an editable source under `--no-build` by itself; the runner
   refuses them all the same.
 * Poetry builds a dependency of the project named by a directory, a file or a repository: a `path`, `file`,
   `git` or `url` key, or a `name @ reference` requirement, is refused with the same sentence. A requirement or
-  dependency name that is not a plain one is refused ("a dependency of this project is not written as a plain
-  package name and version, so nothing was run").
+  dependency name that is not a plain one is refused (the plain sentence below).
 * Pipenv builds a dependency written as a path, a file or a repository, in a table or in the KEY
   (`"name @ file:///..."`, `"-e ./dir"`), and `PIP_ONLY_BINARY` does not stop it. A string value holding a
   reference is refused too. In every category of the
@@ -906,10 +907,46 @@ What is closed:
   name, a string value `*` or version specifiers, and a table may hold only `version`, `extras`, `markers`,
   `index` and the environment marker keys (`sys_platform`, `python_version` and the rest). The same two
   sentences are used.
+* Pipenv takes packages only from `https://pypi.org/simple` (a trailing slash is the same). A `source` in the
+  `Pipfile`, and `_meta.sources` in `Pipfile.lock` (which outranks the `Pipfile` for part of what Pipenv does),
+  must be absent or a list of tables whose `url` is exactly that and whose `verify_ssl` is absent or `true`. A
+  `file:` URL, another host, a `$VAR` or `${VAR}`, credentials in the URL or anything that is not such a list is
+  refused (the index sentence below).
+* Pipenv reads a `pylock.toml` or `pylock.<name>.toml` in the lockfile's directory before `Pipfile.lock` and
+  takes its index from it, so such a file, or a `[pipenv] pylock_name`, is refused (the pylock sentence below).
+* The host tests of the runner stand a loopback index in for PyPI through `VERIFIER_TEST_PIPENV_INDEX`, which
+  is read only by an unprivileged test runner (`VERIFIER_ALLOW_UNPRIVILEGED=1`). A root runner never reads it,
+  and neither the bootstrap nor the repository sets a variable of the runner.
 * Pipenv loads a `.env` file, which can set `PYTHONPATH`: it is told not to.
 * `cargo update` runs a `rustc` or a credential program a `.cargo/config.toml` names (setting `RUSTC` does
   not stop the second): it is started outside the repository, so no configuration of the repository is read.
   A repository that needs its own registry configuration therefore fails.
+
+The refusal sentences, each the whole `runner_error` and `excerpt` (`STATIC` stands for "write name, version
+and dependencies in [project], remove dynamic and [tool.poetry], or update this lockfile with your own
+runner"):
+
+* dynamic: "a project in this repository computes its version or dependencies when it is built, and reading it
+  would run its code, so nothing was run; STATIC"
+* static: "a project in this repository does not state its name, version and dependencies plainly, so reading
+  it could run its code, and nothing was run; STATIC"
+* local: "a dependency of this project is a directory, file or repository that would be built, which runs its
+  code, so nothing was run; depend on a release from a package index, or update this lockfile with your own
+  runner"
+* plain: "a dependency of this project is not written as a plain package name and version, so nothing was run;
+  write it as a name with version specifiers, or update this lockfile with your own runner"
+* parent: "a directory above the lockfile is a uv workspace, which would read projects this runner has not
+  checked, so nothing was run; remove that workspace table, or update this lockfile with your own runner"
+* members: "the uv workspace members are written in a way this runner does not follow, so nothing was run;
+  list at most 200 plain directories of the repository, none reached through a symlink, or update this
+  lockfile with your own runner"
+* index: "this project names another package index than https://pypi.org/simple, or turns its certificate
+  check off, so nothing was run; a private index needs your own runner"
+* pylock: "this project has a pylock.toml, which Pipenv would take its index from, so nothing was run; remove
+  it, or update this lockfile with your own runner"
+
+The failure text of a tool (the excerpt) is bounded but **untrusted**: it holds what the tool and the
+repository's own names said. The platform escapes it wherever it shows it.
 
 For every kind of version 6, "the lockfile names a package at the version asked for" means that one of its
 entries for that package has that version, not that all of them do (a `package-lock.json` is judged the same
@@ -1307,6 +1344,22 @@ echo 'poetry==<version>' | uv pip compile - --generate-hashes --universal --pyth
 Then run `tests/test_lockfile_real_tools.py` with that release on the `PATH` (each tool's behaviour is what
 the refusals above were written from) and `verifier/test/contract.sh python`. The `rust` and `ruby` tools
 move with their base images.
+
+### Re-verify on a tool upgrade
+
+The refusals of version 6 were written from what these releases do. Check each again, with the real tool
+(`tests/test_lockfile_real_tools.py` and a probe), before a new release is pinned:
+
+* **uv**: what makes it build a first-party project; that `--no-build` covers path, editable and flat-index
+  sources; refusal of transitive URL references; workspace discovery (above and by member patterns, symlinks
+  included); what `uv.toml` accepts; new `[tool.uv.sources]` keys.
+* **Pipenv**: where sources come from (`Pipfile`, `Pipfile.lock`, `pylock.toml`), direct references,
+  `VIRTUAL_ENV` precedence, `[requires]`, `pylock.toml`, working without pip in the venv.
+* **Poetry**: `--no-plugins`, active venv precedence, working without pip.
+* **Cargo**: configuration read from the start directory and not from `--manifest-path`; `RUSTC`.
+* **Bundler**: `BUNDLE_VERSION=system`, `BUNDLE_APP_CONFIG`, `BUNDLE_PLUGINS=false`, the lock section layout.
+* **The image's Python**: `tomllib`, and `os.scandir` with `fnmatch` for the member walk (it stands in for
+  `glob(include_hidden=True)`, which follows symlinks).
 
 ### Bumping pip or Python in the python image
 
