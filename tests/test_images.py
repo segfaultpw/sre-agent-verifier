@@ -270,6 +270,49 @@ class JavaImageFloorsTest(unittest.TestCase):
         )
 
 
+class LockToolsTest(unittest.TestCase):
+    LOCKS = {"uv": "lock-tools-uv.lock", "poetry": "lock-tools-poetry.lock", "pipenv": "lock-tools-pipenv.lock"}
+
+    def test_each_tool_and_every_dependency_of_it_is_pinned_and_carries_only_sha256_hashes(self):
+        for tool, name in self.LOCKS.items():
+            with self.subTest(tool=tool):
+                lines = PythonImageInputsTest.requirement_lines(name)
+                for line in lines:
+                    self.assertRegex(
+                        line,
+                        r"\A[A-Za-z0-9._-]+==[0-9][A-Za-z0-9.!+]*( ;[^-]+?)?( +--hash=sha256:[0-9a-f]{64})+\Z",
+                        "%s: %s is not pinned by hash" % (name, line[:80]),
+                    )
+                self.assertEqual(len([l for l in lines if l.startswith("%s==" % tool)]), 1)
+
+    def test_the_python_image_installs_them_after_the_pip_fix_and_nothing_is_resolved(self):
+        text = dockerfile("python")
+        self.assertIn("bash /tmp/lock-tools/install-lock-tools.sh", text)
+        self.assertGreater(text.index("install-lock-tools.sh"), text.index("fix-pip-vendored.sh"))
+        script = PYTHON_DIR / "install-lock-tools.sh"
+        self.assertTrue(os.access(script, os.X_OK))
+        body = script.read_text()
+        self.assertIn("set -euo pipefail", body)
+        self.assertIn("--require-hashes --only-binary :all: --no-deps", body)
+        self.assertEqual(body.count("pip install") + body.count('bin/python" install'), 2)
+        self.assertIn('"$here/lock-tools-uv.lock"', body)
+        self.assertIn('"$here/lock-tools-$tool.lock"', body)
+        self.assertIn("PYTHONSAFEPATH=1", body)
+
+    def test_the_tools_stay_off_the_path(self):
+        settings = [l for l in dockerfile("python").split("\n") if l.startswith("ENV ")]
+        self.assertNotIn("lock-tools", " ".join(settings) + (PYTHON_DIR / "step.env").read_text())
+
+    def test_the_rust_image_takes_cargo_out_of_the_toolchain_and_leaves_rustup(self):
+        text = dockerfile("rust")
+        self.assertIn('"$toolchain/bin/cargo" "$toolchain/bin/rustc"', text)
+        self.assertIn("COPY --from=rust /out /opt/rust", text)
+        # The toolchain's libraries are world-writable in the official image.
+        self.assertIn("chmod -R go-w /out", text.split("\nFROM ")[1])
+        final = text.split("\nFROM ")[-1]
+        self.assertNotIn("rustup", final)
+
+
 class ScannerExceptionTest(unittest.TestCase):
     def test_are_the_only_two_openvex_documents_under_verifier_the_node_images_and_the_python_images(self):
         documents = sorted(VERIFIER.glob("**/*.openvex.json"))
@@ -385,6 +428,13 @@ class BaseImagesDoNotGoStaleTest(unittest.TestCase):
         self.assertRegex(
             entry,
             r"dependency-name: elixir\n\s+update-types:\n\s+- \"version-update:semver-major\"\n\s+- \"version-update:semver-minor\"",
+        )
+
+    def test_dependabot_ignores_the_ruby_image_minor_and_major_bumps(self):
+        self.assertIn("FROM ruby:3.4-", dockerfile("ruby"))
+        self.assertRegex(
+            self.docker_entry(),
+            r"dependency-name: ruby\n\s+update-types:\n\s+- \"version-update:semver-major\"\n\s+- \"version-update:semver-minor\"",
         )
 
     def test_dependabot_ignores_the_non_lts_majors_of_node_and_the_jdk(self):

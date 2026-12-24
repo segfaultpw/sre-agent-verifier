@@ -918,7 +918,7 @@ that only dispatches, so the 15-minute Lambda limit never applies to a run).
 ## Images
 
 One per runtime: `elixir`, `node` (JavaScript and TypeScript), `python`, `go`, `java`,
-`php`. Each is built from `verifier/images/<runtime>/Dockerfile` with `verifier/` as the
+`php`, `rust`, `ruby`. Each is built from `verifier/images/<runtime>/Dockerfile` with `verifier/` as the
 context, from a base pinned by the digest of its multi-arch index (a tag its publisher
 re-points, so the refresh below can move it), for both `amd64` and `arm64`, each on a native
 runner, and published on its own: one runtime failing never stops another. The leg that builds an image contract-tests it, scans it

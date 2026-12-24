@@ -67,6 +67,11 @@
 # gzip result the platform inflated, with no URL or secret on any command line and none in the result.
 # The runner with real npm, Yarn, pnpm and Go, offline, is tests/test_lockfile_real_tools.py.
 #
+# Runner version 6: the python, rust and ruby images also run a lockfile run for each tool they carry
+# (uv, Poetry, Pipenv; Cargo; Bundler) with a proxy that leads nowhere, and the run has to report the
+# tool's own failure, not a tool that is not installed. The rust and ruby images run lockfile mode only,
+# so the session, network, scan and semgrep cases are not run for them.
+#
 # The go image also has a toolchain floor: Go 1.26.10 or later (the release that fixes the
 # standard library advisories the scan reported), checked with `go version` in the image.
 #
@@ -241,7 +246,7 @@ session_cases() {
   # /run/lock is made writable for this case (the images make it unwritable, and a runtime may not).
   run_session "$tag" "$tmp" "$port" "$scenario" "$results" -e "VERIFIER_TEST_PRELUDE=chmod 1777 /run/lock"
   expect_all_pass "$results/ready.json" "the session boot"
-  jq -e '.baseline_green == true and .runner.version == 5' "$results/ready.json" >/dev/null || fail "the ready report is not green, version 5"
+  jq -e '.baseline_green == true and .runner.version == 6' "$results/ready.json" >/dev/null || fail "the ready report is not green, version 6"
   expect_all_pass "$results/result-1.json" "job 1"
   expect_all_pass "$results/result-2.json" "job 2 (a daemon from job 1 dead, the tree restored as the base commit)"
   expect_all_pass "$results/result-4.json" "job 4 (setup did not rerun)"
@@ -590,7 +595,7 @@ RULES
 
   [ -s "$results/result.json" ] || fail "no scan result was uploaded"
   jq -e '
-    .schema == 1 and .runner.version == 5 and (has("runner_error") | not) and .truncated == false
+    .schema == 1 and .runner.version == 6 and (has("runner_error") | not) and .truncated == false
     and .files_scanned == 2
     and ((.findings | map([.rule_id, .path, .start_line, .end_line, .text, .message]) | sort)
          == ([["sre-fixture-requests-timeout", "lib/bad.py", 2, 2, "requests.get(\"http://x\")\n", "requests call without a timeout"],
@@ -644,6 +649,7 @@ run_lockfile() {
     -v "$tmp/lock-origin:/origin:ro" -v "$results/scan:/scan" \
     -e "BOOTSTRAP_URL=http://127.0.0.1:$port/webhooks/verifier/lockfiles/l1/SIGSECRET/bootstrap" \
     -e "AWS_SECRET_ACCESS_KEY=leak-aws" \
+    "${@:6}" \
     --entrypoint /bin/sh "$tag" -c '
       ( while :; do cat /proc/[0-9]*/cmdline 2>/dev/null | tr "\000" "\n" | grep -a -e "127[.]0[.]0[.]1:" -e "ghs_contrac[t]" -e "SIGSECRE[T]" -e "leak-aw[s]" >>/scan/found; sleep 0.01; done ) >/dev/null 2>&1 &
       exec /usr/local/bin/verifier-run' || fail "the runner exited non-zero on a lockfile run"
@@ -685,7 +691,7 @@ lockfile_cases() {
                  updates: [{name: "--registry=http://127.0.0.1:1/", version: "1.0.0"}]}}}' >"$scenario"
   run_lockfile "$tag" "$tmp" "$port" "$scenario" "$results"
   [ -s "$results/result.json" ] || fail "no lockfile result was uploaded for a refused bootstrap"
-  jq -e '.schema == 1 and .runner == 5 and .status == "failed" and .files == []
+  jq -e '.schema == 1 and .runner == 6 and .status == "failed" and .files == []
          and (.runner_error | test("not one the ecosystem allows"))' "$results/result.json" >/dev/null || {
     jq . "$results/result.json" >&2
     fail "a package name that is an option of the package manager was not refused"
@@ -711,7 +717,7 @@ lockfile_cases() {
                  updates: [{name: "leaf", version: "1.2.0"}]}}}' >"$scenario"
   run_lockfile "$tag" "$tmp" "$port" "$scenario" "$results"
   [ -s "$results/result.json" ] || fail "no lockfile result was uploaded"
-  jq -e '.schema == 1 and .runner == 5 and .status == "failed" and .files == [] and (has("runner_error") | not)
+  jq -e '.schema == 1 and .runner == 6 and .status == "failed" and .files == [] and (has("runner_error") | not)
          and (.excerpt | test("not installed in this image"))' "$results/result.json" >/dev/null || {
     jq . "$results/result.json" >&2
     fail "a package manager the image does not carry was not reported as such"
@@ -725,6 +731,100 @@ lockfile_cases() {
   if grep -q 'ghs_contract_read_only_token\|leak-aws\|127.0.0.1\|SIGSECRET\|/origin' "$results/result.json"; then
     fail "a secret or a path leaked into the lockfile result"
   fi
+}
+
+# lockfile_origin DIR: the files on standard input, `== path` before each, become a repository there.
+lockfile_origin() {
+  local origin=$1 line path=""
+  mkdir -p "$origin"
+  while IFS= read -r line; do
+    case "$line" in
+      "== "*)
+        path=${line#== }
+        mkdir -p "$origin/$(dirname "$path")"
+        : >"$origin/$path"
+        ;;
+      *) printf '%s\n' "$line" >>"$origin/$path" ;;
+    esac
+  done
+  git -C "$origin" init -q -b main
+  git -C "$origin" add -A
+  git -C "$origin" -c user.email=t@t -c user.name=t commit -q -m base
+  git -C "$origin" rev-parse HEAD
+  docker run --rm -v "$origin:/o" busybox chown -R 0:0 /o >/dev/null
+}
+
+# lockfile_files KIND: the repository of a version 6 kind.
+lockfile_files() {
+  case "$1" in
+    uv)
+      printf '%s\n' '== pyproject.toml' '[project]' 'name = "app"' 'version = "1.0.0"' 'requires-python = ">=3.10"' 'dependencies = ["leaf"]' \
+        '== uv.lock' 'version = 1' 'requires-python = ">=3.10"' '' '[[package]]' 'name = "leaf"' 'version = "1.0.0"' 'source = { registry = "https://pypi.org/simple" }'
+      ;;
+    poetry)
+      printf '%s\n' '== pyproject.toml' '[project]' 'name = "app"' 'version = "1.0.0"' 'requires-python = ">=3.10"' 'dependencies = ["leaf"]' \
+        '== poetry.lock' '# This file is automatically @generated by Poetry 2.5.3 and should not be changed by hand.' '' '[[package]]' 'name = "leaf"' 'version = "1.0.0"' '' '[metadata]' 'lock-version = "2.1"' 'python-versions = "*"'
+      ;;
+    pipenv)
+      printf '%s\n' '== Pipfile' '[packages]' 'leaf = "*"' \
+        '== Pipfile.lock' '{"_meta": {"requires": {}}, "default": {"leaf": {"version": "==1.0.0"}}, "develop": {}}'
+      ;;
+    cargo)
+      printf '%s\n' '== Cargo.toml' '[package]' 'name = "app"' 'version = "1.0.0"' 'edition = "2021"' '' '[dependencies]' 'leaf = "1"' '== src/lib.rs' '' \
+        '== Cargo.lock' 'version = 4' '' '[[package]]' 'name = "app"' 'version = "1.0.0"' 'dependencies = ["leaf"]' '' '[[package]]' 'name = "leaf"' 'version = "1.0.0"' \
+        'source = "registry+https://github.com/rust-lang/crates.io-index"' 'checksum = "0000000000000000000000000000000000000000000000000000000000000000"'
+      ;;
+    bundler)
+      printf '%s\n' '== Gemfile' 'source "https://rubygems.org"' 'gem "leaf"' \
+        '== Gemfile.lock' 'GEM' '  remote: https://rubygems.org/' '  specs:' '    leaf (1.0.0)' '' 'PLATFORMS' '  ruby' '' 'DEPENDENCIES' '  leaf'
+      ;;
+  esac
+}
+
+# lockfile_tool_cases RUNTIME TAG TMP: runner version 6's kinds with the image's own tools, started as
+# root with the real uid separation and no way out (the proxy of the task leads nowhere). The run reaches
+# the tool and reports what the tool said.
+lockfile_tool_cases() {
+  local runtime=$1 tag=$2 tmp=$3 kinds kind eco lock manifest sha dir results scenario port tool
+  case "$runtime" in
+    python) kinds="uv poetry pipenv" ;;
+    rust) kinds=cargo ;;
+    ruby) kinds=bundler ;;
+    *) return 0 ;;
+  esac
+  for kind in $kinds; do
+    case "$kind" in
+      uv) eco=PyPI lock=uv.lock manifest=pyproject.toml tool=/opt/lock-tools/bin/uv ;;
+      poetry) eco=PyPI lock=poetry.lock manifest=pyproject.toml tool=/opt/lock-tools/bin/poetry ;;
+      pipenv) eco=PyPI lock=Pipfile.lock manifest=Pipfile tool=/opt/lock-tools/bin/pipenv ;;
+      cargo) eco=crates.io lock=Cargo.lock manifest=Cargo.toml tool=/opt/rust/bin/cargo ;;
+      bundler) eco=RubyGems lock=Gemfile.lock manifest=Gemfile tool=/usr/local/bin/bundle ;;
+    esac
+    docker run --rm --network none --user 10001:10001 -e HOME=/tmp --entrypoint "$tool" "$tag" --version ||
+      fail "$kind does not run as the unprivileged user in the $runtime image"
+
+    dir="$tmp/kind-$kind"
+    sha=$(lockfile_files "$kind" | lockfile_origin "$dir/lock-origin")
+    results=$(mktemp -d -p "$tmp")
+    scenario="$results/scenario.json"
+    port=$((20000 + RANDOM % 20000))
+    jq -n --arg sha "$sha" --arg eco "$eco" --arg lock "$lock" --arg manifest "$manifest" '{
+      validate_result: "lockfile",
+      bootstrap: {
+        mode: "lockfile", repo_url: "file:///origin", repo_token: "ghs_contract_read_only_token", base_sha: $sha,
+        result_url: "http://127.0.0.1:@PORT@/lockfile/result", setup_done_url: "http://127.0.0.1:@PORT@/lockfile/setup_done",
+        wall_clock_seconds: 300,
+        lockfile: {ecosystem: $eco, lockfile_path: $lock, manifest_path: $manifest,
+                   updates: [{name: "leaf", version: "1.2.0"}]}}}' >"$scenario"
+    run_lockfile "$tag" "$dir" "$port" "$scenario" "$results" \
+      -e HTTP_PROXY=http://127.0.0.1:9 -e HTTPS_PROXY=http://127.0.0.1:9 -e NO_PROXY=127.0.0.1
+    jq -e '.schema == 1 and .runner == 6 and .status == "failed" and .files == [] and (has("runner_error") | not)
+           and (.excerpt | test("the command failed \\(exit")) and (.excerpt | test("not installed") | not)' "$results/result.json" >/dev/null || {
+      jq . "$results/result.json" >&2
+      fail "a $kind run with no way out did not report the tool's own failure"
+    }
+    echo "ok: $kind started its tool: $(jq -r '.excerpt' "$results/result.json" | tail -n 3 | tr '\n' ' ')"
+  done
 }
 
 # corpus_cases TAG: the platform's shared static analysis corpus (verifier/test/corpus, copied by
@@ -1014,14 +1114,25 @@ sleep 0.5'
     fail "a sandbox user whose primary group is 0 was not refused"
   }
 
-  session_cases "$tag" "$tmp" "$sha"
-  network_cases "$tag" "$tmp" "$sha"
-  root_exec_cases "$tag" "$tmp" "$sha"
-  trust_cases "$tag"
-  semgrep_cases "$runtime" "$tag" "$tmp"
-  scan_cases "$tag" "$tmp"
-  lockfile_cases "$runtime" "$tag" "$tmp"
-  corpus_cases "$tag"
+  # The rust and ruby images run lockfile mode only.
+  case "$runtime" in
+    rust | ruby)
+      trust_cases "$tag"
+      lockfile_cases "$runtime" "$tag" "$tmp"
+      lockfile_tool_cases "$runtime" "$tag" "$tmp"
+      ;;
+    *)
+      session_cases "$tag" "$tmp" "$sha"
+      network_cases "$tag" "$tmp" "$sha"
+      root_exec_cases "$tag" "$tmp" "$sha"
+      trust_cases "$tag"
+      semgrep_cases "$runtime" "$tag" "$tmp"
+      scan_cases "$tag" "$tmp"
+      lockfile_cases "$runtime" "$tag" "$tmp"
+      lockfile_tool_cases "$runtime" "$tag" "$tmp"
+      corpus_cases "$tag"
+      ;;
+  esac
 
   echo "ok: $runtime"
 done

@@ -16,7 +16,8 @@ import unittest
 from support import (
     CONTRACT,
     IMAGES,
-    RUNTIMES,
+    LOCKFILE_ONLY,
+    SEMGREP_RUNTIMES,
     VERIFIER,
     TempDirCase,
     dockerfile,
@@ -46,9 +47,14 @@ def requirement_lines(path):
 
 
 class DockerfilesTest(unittest.TestCase):
+    def test_the_lockfile_only_images_carry_no_semgrep(self):
+        for runtime in LOCKFILE_ONLY:
+            with self.subTest(runtime=runtime):
+                self.assertNotIn("semgrep", dockerfile(runtime).split("\nFROM ", 1)[1])
+
     def pins(self):
         found = {}
-        for runtime in RUNTIMES:
+        for runtime in SEMGREP_RUNTIMES:
             matches = INSTALL_RUN.findall(dockerfile(runtime))
             self.assertEqual(len(matches), 1, "%s runs the semgrep install %d times" % (runtime, len(matches)))
             found[runtime] = matches[0]
@@ -62,7 +68,7 @@ class DockerfilesTest(unittest.TestCase):
         self.assertRegex(semgrep, r"\A[0-9]+\.[0-9]+\.[0-9]+\Z")
 
     def test_the_install_comes_after_the_last_package_step_and_before_the_hardening(self):
-        for runtime in RUNTIMES:
+        for runtime in SEMGREP_RUNTIMES:
             with self.subTest(runtime=runtime):
                 text = dockerfile(runtime)
                 at = text.index("install-semgrep.sh")
@@ -80,7 +86,7 @@ class DockerfilesTest(unittest.TestCase):
                     self.assertGreater(text.index(later), at, later)
 
     def test_every_image_has_what_the_install_needs_to_fetch_and_to_check(self):
-        for runtime in RUNTIMES:
+        for runtime in SEMGREP_RUNTIMES:
             with self.subTest(runtime=runtime):
                 text = dockerfile(runtime)
                 for tool in ("curl", "ca-certificates", " jq ", "coreutils"):
