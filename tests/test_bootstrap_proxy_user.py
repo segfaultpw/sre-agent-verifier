@@ -1,8 +1,8 @@
 """Before the bootstrap is claimed, the runner authenticates to the egress proxy as `<kind>:<id>` with the
 URL's signature segment as the secret, both read from its own bootstrap URL. The URL is the one the
 platform signs: `/webhooks/verifier/<id>/<signature>/bootstrap` for a run and the same with `sessions/`,
-`scans/` or `lockfiles/` before the id for a session, a scan and a lockfile run. These tests use those
-real shapes (the router of the platform has exactly these four) and a proxy that admits only the credential
+`scans/`, `lockfiles/` or `images/` before the id for a session, a scan, a lockfile run and an image scan. These
+tests use those real shapes (the router of the platform has exactly these five) and a proxy that admits only the credential
 the platform lists, so a runner that derives the wrong user is refused at the bootstrap and never gets
 as far as a result. Standard library only."""
 
@@ -18,6 +18,7 @@ SHAPES = [
     ("session", "/webhooks/verifier/sessions/s1/SIGSECRET/bootstrap", "session:s1"),
     ("scan", "/webhooks/verifier/scans/c1/SIGSECRET/bootstrap", "scan:c1"),
     ("lockfile", "/webhooks/verifier/lockfiles/l1/SIGSECRET/bootstrap", "lockfile:l1"),
+    ("image", "/webhooks/verifier/images/i1/SIGSECRET/bootstrap", "image:i1"),
 ]
 
 
@@ -60,12 +61,12 @@ class PreBootstrapProxyUserTest(SessionCase):
                 self.assertEqual([e["user"] for e in proxy.seen(kind="bootstrap", allowed=True)], [user])
 
     def test_a_path_that_names_nothing_is_refused_before_anything_is_sent(self):
-        for path in ("/webhooks/verifier/bootstrap", "/webhooks/verifier/lockfiles/bootstrap", "/webhooks/verifier/scans//SIGSECRET/bootstrap", "/something/else"):
+        for path in ("/webhooks/verifier/bootstrap", "/webhooks/verifier/lockfiles/bootstrap", "/webhooks/verifier/scans//SIGSECRET/bootstrap", "/webhooks/verifier/images/bootstrap", "/something/else"):
             with self.subTest(path=path):
                 self.setUp()
                 platform, proxy, done = self.reach_bootstrap(path, "run:r1")
                 self.assertEqual(done.returncode, 1)
-                self.assertIn("names no run, session, scan or lockfile run", done.stdout)
+                self.assertIn("names no run, session, scan, lockfile run or image scan", done.stdout)
                 self.assertEqual(platform.requests(), [])
 
     def test_a_run_whose_id_is_a_kind_word_is_still_a_run(self):

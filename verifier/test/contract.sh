@@ -72,6 +72,11 @@
 # tool's own failure, not a tool that is not installed. The rust and ruby images run lockfile mode only,
 # so the session, network, scan and semgrep cases are not run for them.
 #
+# Image mode (runner version 7), in the scanner image alone, which runs no other mode here: the
+# pinned Trivy, the empty Java index, what the unprivileged user can write, a refused reference and
+# a pull that reaches no registry, with the registry password on no command line, in no output and
+# not in the result.
+#
 # The go image also has a toolchain floor: Go 1.26.10 or later (the release that fixes the
 # standard library advisories the scan reported), checked with `go version` in the image.
 #
@@ -246,7 +251,7 @@ session_cases() {
   # /run/lock is made writable for this case (the images make it unwritable, and a runtime may not).
   run_session "$tag" "$tmp" "$port" "$scenario" "$results" -e "VERIFIER_TEST_PRELUDE=chmod 1777 /run/lock"
   expect_all_pass "$results/ready.json" "the session boot"
-  jq -e '.baseline_green == true and .runner.version == 6' "$results/ready.json" >/dev/null || fail "the ready report is not green, version 6"
+  jq -e '.baseline_green == true and .runner.version == 7' "$results/ready.json" >/dev/null || fail "the ready report is not green, version 7"
   expect_all_pass "$results/result-1.json" "job 1"
   expect_all_pass "$results/result-2.json" "job 2 (a daemon from job 1 dead, the tree restored as the base commit)"
   expect_all_pass "$results/result-4.json" "job 4 (setup did not rerun)"
@@ -446,6 +451,48 @@ scanner_image_cases() {
     fail "the image lets the unprivileged user write where it must not"
 }
 
+# image_cases TAG TMP: runner version 7's image mode with the image's own Trivy, as the real
+# unprivileged user. A reference that is an option is refused before Trivy starts; a pull from a
+# port nothing listens on is reported as a registry that was not reached; the registry password is
+# on no command line, in no output and not in the result.
+image_cases() {
+  local tag=$1 tmp=$2 results port ref reason
+  for ref in "--insecure" "127.0.0.1:1/app/x:1"; do
+    if [ "$ref" = --insecure ]; then reason=bootstrap; else reason=registry; fi
+    results=$(mktemp -d -p "$tmp")
+    mkdir -p "$results/scan"
+    : >"$results/events.jsonl"
+    port=$((20000 + RANDOM % 20000))
+    jq -n --arg ref "$ref" '{bootstrap: {
+        mode: "image", result_url: "http://127.0.0.1:@PORT@/result", wall_clock_seconds: 120,
+        image: {ref: $ref, platforms: ["linux/amd64", "linux/arm64"], max_image_size: "10GB", max_packages: 20000},
+        registry_auth: {username: "AWS", password: "contract-registry-password"}}}' >"$results/scenario.json"
+    python3 "$here/test/fake_platform.py" --scenario "$results/scenario.json" --port "$port" --results "$results" --log "$results/events.jsonl" &
+    server_pid=$!
+    sleep 1
+    docker run --rm --network host -v "$results/scan:/scan" \
+      -e "BOOTSTRAP_URL=http://127.0.0.1:$port/webhooks/verifier/images/i1/SIGSECRET/bootstrap" \
+      --entrypoint /bin/sh "$tag" -c '
+        ( while :; do cat /proc/[0-9]*/cmdline 2>/dev/null | tr "\000" "\n" | grep -a -e "contract-registry-passwor[d]" -e "SIGSECRE[T]" >>/scan/found; sleep 0.01; done ) >/dev/null 2>&1 &
+        exec /usr/local/bin/verifier-run' >"$results/output" 2>&1 || {
+      cat "$results/output" >&2
+      fail "the runner exited non-zero on an image scan"
+    }
+    kill "$server_pid" 2>/dev/null || true
+    wait "$server_pid" 2>/dev/null || true
+    server_pid=""
+    if [ -s "$results/scan/found" ]; then fail "a secret of the image scan was on a command line"; fi
+    jq -e --arg reason "$reason" '.schema == 1 and .runner == 7 and .status == "failed" and .reason == $reason' \
+      "$results/result.json" >/dev/null || {
+      jq . "$results/result.json" >&2
+      fail "the image scan of $ref did not end $reason"
+    }
+    if grep -q "contract-registry-password" "$results/result.json" "$results/output"; then
+      fail "the registry password reached the result or the log"
+    fi
+  done
+}
+
 # trust_cases TAG: the runner refuses to start when a program it runs as root, or a directory it
 # looks the program up in, can be changed by group or other (an image defect: nothing of the
 # repository has run when this is checked).
@@ -611,7 +658,7 @@ RULES
 
   [ -s "$results/result.json" ] || fail "no scan result was uploaded"
   jq -e '
-    .schema == 1 and .runner.version == 6 and (has("runner_error") | not) and .truncated == false
+    .schema == 1 and .runner.version == 7 and (has("runner_error") | not) and .truncated == false
     and .files_scanned == 2
     and ((.findings | map([.rule_id, .path, .start_line, .end_line, .text, .message]) | sort)
          == ([["sre-fixture-requests-timeout", "lib/bad.py", 2, 2, "requests.get(\"http://x\")\n", "requests call without a timeout"],
@@ -707,7 +754,7 @@ lockfile_cases() {
                  updates: [{name: "--registry=http://127.0.0.1:1/", version: "1.0.0"}]}}}' >"$scenario"
   run_lockfile "$tag" "$tmp" "$port" "$scenario" "$results"
   [ -s "$results/result.json" ] || fail "no lockfile result was uploaded for a refused bootstrap"
-  jq -e '.schema == 1 and .runner == 6 and .status == "failed" and .files == []
+  jq -e '.schema == 1 and .runner == 7 and .status == "failed" and .files == []
          and (.runner_error | test("not one the ecosystem allows"))' "$results/result.json" >/dev/null || {
     jq . "$results/result.json" >&2
     fail "a package name that is an option of the package manager was not refused"
@@ -733,7 +780,7 @@ lockfile_cases() {
                  updates: [{name: "leaf", version: "1.2.0"}]}}}' >"$scenario"
   run_lockfile "$tag" "$tmp" "$port" "$scenario" "$results"
   [ -s "$results/result.json" ] || fail "no lockfile result was uploaded"
-  jq -e '.schema == 1 and .runner == 6 and .status == "failed" and .files == [] and (has("runner_error") | not)
+  jq -e '.schema == 1 and .runner == 7 and .status == "failed" and .files == [] and (has("runner_error") | not)
          and (.excerpt | test("not installed in this image"))' "$results/result.json" >/dev/null || {
     jq . "$results/result.json" >&2
     fail "a package manager the image does not carry was not reported as such"
@@ -834,7 +881,7 @@ lockfile_tool_cases() {
                    updates: [{name: "leaf", version: "1.2.0"}]}}}' >"$scenario"
     run_lockfile "$tag" "$dir" "$port" "$scenario" "$results" \
       -e HTTP_PROXY=http://127.0.0.1:9 -e HTTPS_PROXY=http://127.0.0.1:9 -e NO_PROXY=127.0.0.1
-    jq -e '.schema == 1 and .runner == 6 and .status == "failed" and .files == [] and (has("runner_error") | not)
+    jq -e '.schema == 1 and .runner == 7 and .status == "failed" and .files == [] and (has("runner_error") | not)
            and (.excerpt | test("the command failed \\(exit")) and (.excerpt | test("not installed") | not)' "$results/result.json" >/dev/null || {
       jq . "$results/result.json" >&2
       fail "a $kind run with no way out did not report the tool's own failure"
@@ -1134,6 +1181,7 @@ sleep 0.5'
   case "$runtime" in
     scanner)
       scanner_image_cases "$tag"
+      image_cases "$tag" "$tmp"
       trust_cases "$tag"
       ;;
     rust | ruby)

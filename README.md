@@ -75,6 +75,11 @@ manifest is put back and checked, and what a tool would run or build from your r
 it starts, except that Bundler evaluates your `Gemfile` and Poetry may build the version it was asked for
 (see "The kinds of version 6" in the contract).
 
+Since runner version 7 the same image can also run an **image scan**: no repository, one container image
+pulled from its registry by Trivy and the list of its packages (names, versions, distribution and digest)
+reported once. It runs nothing of the image, hands a registry password to Trivy through its environment
+only, and is served by the `scanner` image (see "Image mode" in the contract).
+
 The runner is root and a repository's commands are not, so it never executes anything those
 commands could have written: everything it runs as root is looked up on one fixed `PATH`, set
 before its first command and never taken from the image, and it refuses to start (exit `2`)
@@ -150,7 +155,8 @@ python images, the scanner exception), the scripts the Dockerfiles run, this rep
 workflow, and the runner's session mode and network rule (`run.sh` driven against a loopback
 platform and a local proxy, in `tests/test_session.py` and `tests/test_session_network.py`),
 and that the runner never executes a program the repository could have planted
-(`tests/test_root_path.py`), and scan mode (`tests/test_scan.py`), lockfile mode
+(`tests/test_root_path.py`), and scan mode (`tests/test_scan.py`), image mode (`tests/test_image.py`
+against a stand-in for Trivy) and the scanner image's filter and pins (`tests/test_trivy.py`), lockfile mode
 (`tests/test_lockfile.py` against a stand-in for each package manager, `tests/test_lockfile_real_tools.py`
 against the real npm, Yarn 1, pnpm, Go, uv, Poetry, Pipenv, Cargo and Bundler on a local registry, when the
 host has them, `tests/test_lockfile_kinds.py` for the kinds of version 6 against stand-ins, and
