@@ -430,6 +430,22 @@ root_exec_cases() {
   done
 }
 
+# scanner_image_cases TAG: what the scanner image carries. Trivy is root's and runs as the
+# unprivileged user with the empty Java index, no vulnerability database is in the image, and the
+# unprivileged user can write none of it.
+scanner_image_cases() {
+  local tag=$1
+  docker run --rm --network none --entrypoint bash "$tag" -c '
+    set -eu
+    /opt/trivy/bin/trivy --version | grep -qx "Version: 0.77.0"
+    test -s /opt/trivy/java-db/trivy-java.db -a -s /opt/trivy/java-db/metadata.json -a -s /opt/trivy/packages.jq
+    test ! -e /opt/trivy/db
+    test -z "$(find /opt/trivy -perm /022 -o ! -user root)"
+    ! command -v semgrep sqlite3 gcc' >/dev/null || fail "the scanner image does not hold what it should"
+  docker run --rm -v "$here/test/image_audit.sh:/audit.sh:ro" --entrypoint bash "$tag" /audit.sh ||
+    fail "the image lets the unprivileged user write where it must not"
+}
+
 # trust_cases TAG: the runner refuses to start when a program it runs as root, or a directory it
 # looks the program up in, can be changed by group or other (an image defect: nothing of the
 # repository has run when this is checked).
@@ -1114,8 +1130,12 @@ sleep 0.5'
     fail "a sandbox user whose primary group is 0 was not refused"
   }
 
-  # The rust and ruby images run lockfile mode only.
+  # The rust and ruby images run lockfile mode only, and the scanner image mode only.
   case "$runtime" in
+    scanner)
+      scanner_image_cases "$tag"
+      trust_cases "$tag"
+      ;;
     rust | ruby)
       trust_cases "$tag"
       lockfile_cases "$runtime" "$tag" "$tmp"

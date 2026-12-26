@@ -23,6 +23,7 @@ One per runtime, multi-arch (`amd64` and `arm64`):
 | PHP | `ghcr.io/segfaultpw/sre-agent-verifier-php` |
 | Rust (lockfile runs only) | `ghcr.io/segfaultpw/sre-agent-verifier-rust` |
 | Ruby (lockfile runs only) | `ghcr.io/segfaultpw/sre-agent-verifier-ruby` |
+| Image scanner (image scans only) | `ghcr.io/segfaultpw/sre-agent-verifier-scanner` |
 
 Pin an image by digest, never by tag. SRE Agent tells you which digests it accepts and,
 when one is retired, which one to move to.
@@ -93,6 +94,41 @@ Every image is built from a base pinned by digest, contract-tested inside the im
 vulnerability blocks publishing. The images are rebuilt every week so operating system and
 toolchain fixes reach them without anyone touching the Dockerfiles. See
 [`.github/workflows/verifier-images.yml`](.github/workflows/verifier-images.yml).
+
+## The scanner image
+
+The `scanner` image lists the packages of a container image. It holds [Trivy](https://trivy.dev) 0.77.0 as a
+package lister only (no vulnerability database; SRE Agent matches the list against advisories on its side).
+Trivy is pinned by the checksums in `verifier/trivy/trivy.lock`. A line that says `UNPINNED` or does not match
+the downloaded archive fails the build, so no unchecked binary is ever published. To pin it, or to move to
+another release (then change the version in the Dockerfile, the lock and `IMAGE_SCANNER` in `run.sh`):
+
+```bash
+curl -fsSL https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_checksums.txt \
+  | grep -E '  trivy_0\.77\.0_Linux-(64bit|ARM64)\.tar\.gz$' | sort > verifier/trivy/trivy.lock
+```
+
+To build the image for both architectures and smoke-test it (needs Docker and the network):
+
+```bash
+docker build -f verifier/images/scanner/Dockerfile -t verifier-contract-scanner:local verifier/
+docker buildx build --platform linux/amd64,linux/arm64 -f verifier/images/scanner/Dockerfile verifier/
+bash verifier/test/contract.sh scanner
+for image in python:3.13-slim maven:3-eclipse-temurin-21; do
+  docker save "$image" -o /tmp/smoke.tar
+  docker run --rm --network none -v /tmp/smoke.tar:/smoke.tar:ro --entrypoint bash verifier-contract-scanner:local -c '
+    mkdir -p /tmp/cache/java-db && cp /opt/trivy/java-db/* /tmp/cache/java-db/ &&
+    /opt/trivy/bin/trivy image --format cyclonedx --offline-scan --skip-java-db-update --disable-telemetry \
+      --skip-version-check --cache-dir /tmp/cache --output /tmp/out.json --input /smoke.tar &&
+    jq -c -f /opt/trivy/packages.jq /tmp/out.json | jq "{os, package_total, truncated}" &&
+    test ! -e /tmp/cache/db'
+done
+docker run --rm --entrypoint bash verifier-contract-scanner:local -c '
+  mkdir -p /tmp/cache/java-db && cp /opt/trivy/java-db/* /tmp/cache/java-db/ &&
+  /opt/trivy/bin/trivy image --image-src remote --format cyclonedx --offline-scan --skip-java-db-update \
+    --disable-telemetry --skip-version-check --max-image-size 10GB --platform linux/arm64 --cache-dir /tmp/cache \
+    --output /tmp/out.json -- public.ecr.aws/docker/library/alpine:3.22 && jq ".os" <(jq -f /opt/trivy/packages.jq /tmp/out.json)'
+```
 
 ## Running verification in your own account
 

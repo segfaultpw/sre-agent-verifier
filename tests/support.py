@@ -16,10 +16,11 @@ WORKFLOW = ROOT / ".github" / "workflows" / "verifier-images.yml"
 DEPENDABOT = ROOT / ".github" / "dependabot.yml"
 CONTRACT = VERIFIER / "contract.md"
 
-RUNTIMES = ["elixir", "node", "python", "go", "java", "php", "rust", "ruby"]
+RUNTIMES = ["elixir", "node", "python", "go", "java", "php", "rust", "ruby", "scanner"]
 # Images that run lockfile mode only: no semgrep, so no scan, and no session or verification run.
 LOCKFILE_ONLY = ["rust", "ruby"]
-SEMGREP_RUNTIMES = [runtime for runtime in RUNTIMES if runtime not in LOCKFILE_ONLY]
+# The image scanner lists the packages of a container image: it reads no repository.
+SEMGREP_RUNTIMES = [runtime for runtime in RUNTIMES if runtime not in LOCKFILE_ONLY + ["scanner"]]
 
 
 def missing_tools(*tools):

@@ -1105,7 +1105,7 @@ that only dispatches, so the 15-minute Lambda limit never applies to a run).
 ## Images
 
 One per runtime: `elixir`, `node` (JavaScript and TypeScript), `python`, `go`, `java`,
-`php`, `rust`, `ruby`. Each is built from `verifier/images/<runtime>/Dockerfile` with `verifier/` as the
+`php`, `rust`, `ruby`, `scanner`. Each is built from `verifier/images/<runtime>/Dockerfile` with `verifier/` as the
 context, from a base pinned by the digest of its multi-arch index (a tag its publisher
 re-points, so the refresh below can move it), for both `amd64` and `arm64`, each on a native
 runner, and published on its own: one runtime failing never stops another. The leg that builds an image contract-tests it, scans it
@@ -1133,6 +1133,15 @@ reads a repository's `rust-toolchain` file and downloads what it names). `ruby` 
 slim image and its Bundler. The `python` image also carries **uv, Poetry and Pipenv** under
 `/opt/lock-tools`, off the `PATH`, so a repository's own `poetry` in a verification is never shadowed
 (`images/python/install-lock-tools.sh`, hash-locked; "Bumping the lockfile tools" below).
+
+The `scanner` image serves image scans only and carries no semgrep and no compiler. It holds **Trivy 0.77.0**
+at `/opt/trivy/bin/trivy`, pinned by version and by the sha256 of each architecture's release archive
+(`verifier/trivy/trivy.lock`; the build fails when the archive does not match), the filter
+`/opt/trivy/packages.jq` and an **empty Java index** under `/opt/trivy/java-db` (`verifier/trivy/empty-java-db.sh`:
+the schema and no rows, with a `NextUpdate` in 2099). Trivy only lists packages: it is given no `--scanners`
+and downloads no vulnerability database. Without the Java index one JAR in an image ends the whole listing;
+with the empty one a JAR is listed by the Maven coordinates it carries, and one that carries none is left out.
+All of it is root's and closed to group and other.
 
 Every other image also carries **semgrep**, the tool the scan mode runs and a profile's `analysis`
 commands can use (`images/*/Dockerfile` runs `semgrep/install-semgrep.sh`, with the release and
