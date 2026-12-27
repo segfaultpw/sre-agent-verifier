@@ -730,7 +730,7 @@ lockfile_cases() {
   local runtime=$1 tag=$2 tmp=$3
   local origin="$tmp/lock-origin" sha results scenario port eco lock manifest
   mkdir -p "$origin"
-  printf '{"name": "app", "lockfileVersion": 3, "requires": true, "packages": {"": {"name": "app"}}}\n' >"$origin/package-lock.json"
+  printf '{"name": "app", "lockfileVersion": 3, "requires": true, "packages": {"": {"name": "app"}, "node_modules/leaf": {"version": "1.0.0"}}}\n' >"$origin/package-lock.json"
   printf '{"name": "app"}\n' >"$origin/package.json"
   printf '%%{\n}\n' >"$origin/mix.lock"
   printf 'defmodule App.MixProject do\nend\n' >"$origin/mix.exs"

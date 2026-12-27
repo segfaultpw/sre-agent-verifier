@@ -2520,7 +2520,9 @@ lockfile_env() {
       ;;
     pnpm)
       # The repository's .pnpmfile.cjs is JavaScript pnpm loads whatever --ignore-scripts says.
+      # pnpm 11 and later reads `pnpm_config_*` and not `npm_config_*`.
       MODE_ENV=(npm_config_ignore_scripts=true npm_config_ignore_pnpmfile=true npm_config_frozen_lockfile=false
+        pnpm_config_ignore_scripts=true pnpm_config_ignore_pnpmfile=true pnpm_config_frozen_lockfile=false
         npm_config_update_notifier=false COREPACK_ENABLE_AUTO_PIN=0 COREPACK_ENABLE_DOWNLOAD_PROMPT=0
         COREPACK_ENV_FILE=0 NODE_USE_ENV_PROXY=1)
       ;;
@@ -2580,46 +2582,7 @@ lockfile_command() {
   for i in "${!LF_NAMES[@]}"; do names+=("${LF_NAMES[$i]}"); done
   if [ "$LF_DIR" != . ]; then run=(env "--chdir=$LF_DIR"); fi
   case "$LF_TOOL" in
-    npm)
-      # Every package is installed, which moves it in the lockfile and, for one the manifest names,
-      # moves its range in the manifest. `npm install` also makes a package the manifest does NOT name
-      # (one only another package needs) a direct dependency of the project, so those are uninstalled
-      # again in a second command: the lockfile keeps the version it was moved to, and the manifest is
-      # back as it was. A package no dependent can use at that version is gone from the lockfile
-      # after it, which the check at the end reports.
-      local indirect=()
-      for i in "${!LF_NAMES[@]}"; do specs+=("${LF_NAMES[$i]}@${LF_VERSIONS[$i]}"); done
-      lockfile_step "${run[@]}" npm install --package-lock-only --ignore-scripts --no-audit --no-fund -- "${specs[@]}"
-      if jq -e 'type == "object"' "$OUT/manifest-before" >/dev/null 2>&1; then
-        for i in "${!LF_NAMES[@]}"; do
-          # The manifest's own: a name in any table that declares a dependency of the project. An uninstall
-          # would take a peer, an optional or a bundled declaration out of the manifest with it.
-          if ! jq -e --arg n "${LF_NAMES[$i]}" '
-              ([.dependencies, .devDependencies, .optionalDependencies, .peerDependencies] | any(type == "object" and has($n)))
-              or ([.bundleDependencies, .bundledDependencies] | any(type == "array" and any(.[]; . == $n)))' "$OUT/manifest-before" >/dev/null 2>&1; then
-            indirect+=("${LF_NAMES[$i]}")
-          fi
-        done
-        if [ "${#indirect[@]}" -gt 0 ]; then
-          lockfile_step "${run[@]}" npm uninstall --package-lock-only --ignore-scripts --no-audit --no-fund -- "${indirect[@]}"
-        fi
-      fi
-      ;;
-    pnpm)
-      for i in "${!LF_NAMES[@]}"; do specs+=("${LF_NAMES[$i]}@${LF_VERSIONS[$i]}"); done
-      lockfile_step "${run[@]}" pnpm update --lockfile-only --ignore-scripts --ignore-pnpmfile -- "${specs[@]}"
-      ;;
-    yarn)
-      for i in "${!LF_NAMES[@]}"; do specs+=("${LF_NAMES[$i]}@${LF_VERSIONS[$i]}"); done
-      if grep -q '^__metadata:' "$OUT/lock-before"; then
-        lockfile_step "${run[@]}" yarn up --recursive --mode=update-lockfile -- "${specs[@]}"
-      elif grep -q '^# yarn lockfile v1' "$OUT/lock-before"; then
-        lockfile_step "${run[@]}" yarn upgrade --ignore-scripts --ignore-engines --non-interactive --no-progress -- "${specs[@]}"
-      else
-        LF_WHY="the yarn.lock is neither a Yarn 1 nor a Yarn Berry lockfile"
-        return 1
-      fi
-      ;;
+    npm | pnpm | yarn) lockfile_command_node ;;
     go)
       for i in "${!LF_NAMES[@]}"; do specs+=("${LF_NAMES[$i]}@v${LF_VERSIONS[$i]}"); done
       lockfile_step "${run[@]}" go get -- "${specs[@]}"
@@ -2649,6 +2612,430 @@ lockfile_command() {
       lockfile_step "${run[@]}" "$bundle" lock
       ;;
   esac
+}
+
+# ---------------------------------------------------------------------------
+# npm, Yarn and pnpm. A vulnerable package is usually one that only another package asks for, and
+# none of the three moves such a package to an exact version by naming it: `npm install` adds it to
+# the project, pnpm 11 and later refuses, `yarn up --recursive` takes no version. So the runner does
+# it in steps. A package the manifest names on the target's major is moved with the tool's own
+# command. Whatever still holds an older copy is pinned for one install by an override (npm and pnpm)
+# or a resolution (Yarn) and then the manifest is put back and installed once more: where every
+# dependent's range allows the version, the lockfile keeps it and the manifest does not change. Where
+# one does not, the override stays in the manifest, and the result says which.
+# ---------------------------------------------------------------------------
+
+# The versions of one package among the `name@version` lines of $OUT/lock-set: `stale` are those on
+# the target's major and below it, `others` are those of every other major.
+LF_AWK_NODE_VERSIONS='
+function core(v) { sub(/[+].*$/, "", v); return v }
+function cmp(a, b,   x, y, i, pa, pb, ra, rb) {
+  a = core(a); b = core(b)
+  pa = index(a, "-"); pb = index(b, "-")
+  ra = pa ? substr(a, pa + 1) : ""; rb = pb ? substr(b, pb + 1) : ""
+  if (pa) a = substr(a, 1, pa - 1)
+  if (pb) b = substr(b, 1, pb - 1)
+  split(a, x, "."); split(b, y, ".")
+  for (i = 1; i <= 3; i++) if (x[i] + 0 != y[i] + 0) return (x[i] + 0 > y[i] + 0) ? 1 : -1
+  if (ra == rb) return 0
+  if (ra == "") return 1
+  if (rb == "") return -1
+  return (ra > rb) ? 1 : -1
+}
+FNR == NR { split($0, row, "\t"); at[row[2]] = row[1]; wanted[row[2]] = row[3]; next }
+{
+  n = split($0, parts, "@")
+  if (n < 2) next
+  v = parts[n]
+  name = substr($0, 1, length($0) - length(v) - 1)
+  if (!(name in wanted) || v !~ /^[0-9]+[.]/) next
+  split(v, has, "."); split(wanted[name], wants, ".")
+  if (has[1] + 0 != wants[1] + 0) print at[name] "\tothers\t" v
+  else if (cmp(v, wanted[name]) < 0) print at[name] "\tstale\t" v
+}'
+
+# Yarn lockfiles of both kinds: `D descriptor version` for every entry, `P parent dependency range`
+# for every dependency an entry lists.
+LF_AWK_YARN_GRAPH='
+BEGIN { q = sprintf("%c", 34) }
+/^#/ || /^$/ { next }
+/^[^ ]/ {
+  line = $0; gsub(q, "", line); sub(/:$/, "", line)
+  count = split(line, list, ", "); deps = 0
+  next
+}
+/^  version:? / {
+  v = $0; sub(/^  version:? /, "", v); gsub(q, "", v)
+  for (i = 1; i <= count; i++) print "D\t" list[i] "\t" v
+  next
+}
+/^  (dependencies|optionalDependencies):/ { deps = 1; next }
+/^  [^ ]/ { deps = 0; next }
+deps && /^    / {
+  line = $0; sub(/^    /, "", line); gsub(q, "", line)
+  sp = index(line, " "); if (!sp) next
+  dep = substr(line, 1, sp - 1); sub(/:$/, "", dep)
+  range = substr(line, sp + 1)
+  for (i = 1; i <= count; i++) {
+    at = index(substr(list[i], 2), "@")
+    if (at) print "P\t" substr(list[i], 1, at) "\t" dep "\t" range
+  }
+}'
+
+# The packages an override stayed in the manifest for, as the JSON the result carries, and the
+# sentence that goes before the tool's output.
+LF_OVERRIDES='[]'
+LF_NOTE=""
+LF_FLAVOUR=""
+LF_PNPM_MAJOR=0
+
+lockfile_command_node() {
+  if ! jq -e 'type == "object"' "$OUT/manifest-before" >/dev/null 2>&1; then
+    LF_WHY="package.json is not a JSON object, so nothing was run"
+    return 1
+  fi
+  LF_FLAVOUR=$LF_TOOL
+  if [ "$LF_TOOL" = yarn ]; then
+    if grep -q '^__metadata:' "$OUT/lock-before"; then
+      LF_FLAVOUR=berry
+    elif ! grep -q '^# yarn lockfile v1' "$OUT/lock-before"; then
+      LF_WHY="the yarn.lock is neither a Yarn 1 nor a Yarn Berry lockfile"
+      return 1
+    fi
+  fi
+  LF_STEPS=(node-moves)
+}
+
+# lockfile_node_exec ARGV...: one command of the npm family, in the lockfile's directory. Answers 1
+# when it did not pass (LAST_STATUS says how, and the caller of the steps reports it).
+lockfile_node_exec() {
+  STEP_ARGV=("$@")
+  if [ "$LF_DIR" != . ]; then STEP_ARGV=(env "--chdir=$LF_DIR" "$@"); fi
+  run_step lockfile "" "" no no
+  STEP_ARGV=()
+  [ "$LAST_STATUS" = pass ]
+}
+
+# lockfile_node_read: $OUT/lock-now and $OUT/lock-set from the lockfile as it is now.
+lockfile_node_read() {
+  local rc
+  lockfile_read "$LF_LOCK" "$OUT/lock-now"
+  rc=$?
+  case "$rc" in
+    3) lockfile_failed "$LF_LOCK is no longer a plain file inside the repository" ;;
+    4) lockfile_failed "$LF_LOCK is now larger than $LOCKFILE_MAX_FILE_BYTES bytes, so it was not used" ;;
+  esac
+  if [ "$rc" -eq 0 ]; then lockfile_set "$OUT/lock-now"; rc=$?; fi
+  case "$rc" in
+    0) lockfile_node_index "$OUT/lock-set" ;;
+    124) lockfile_failed "$LOCKFILE_CLOCK_SENTENCE" ;;
+    *) lockfile_failed "the lockfile the command left could not be read for the check" ;;
+  esac
+}
+
+# lockfile_node_index SET: SET.versions, the older and the other-major versions of every update in the
+# set, in one pass over it.
+lockfile_node_index() {
+  local i
+  for i in "${!LF_NAMES[@]}"; do printf '%s\t%s\t%s\n' "$i" "${LF_NAMES[$i]}" "${LF_VERSIONS[$i]}"; done >"$OUT/wanted.tsv"
+  awk "$LF_AWK_NODE_VERSIONS" "$OUT/wanted.tsv" "$1" | sort -u >"$1.versions"
+}
+
+# lockfile_node_versions WANT INDEX SET: the `stale` or `others` versions of update INDEX in the set.
+lockfile_node_versions() {
+  awk -F '\t' -v i="$2" -v want="$1" '$1 == i && $2 == want { print $3 }' "$3.versions"
+}
+
+# lockfile_node_stale: LF_STALE, the indexes of the updates the lockfile still holds an older copy of.
+LF_STALE=()
+lockfile_node_stale() {
+  local i
+  LF_STALE=()
+  lockfile_node_read
+  for i in "${!LF_NAMES[@]}"; do
+    if [ -n "$(lockfile_node_versions stale "$i" "$OUT/lock-set")" ]; then LF_STALE+=("$i"); fi
+  done
+}
+
+# lockfile_node_range NAME: the range the manifest asks for NAME with, or status 1 when no table of
+# it names the package.
+lockfile_node_range() {
+  jq -er --arg n "$1" '
+    [.dependencies, .devDependencies, .optionalDependencies, .peerDependencies]
+    | map(select(type == "object" and has($n)) | .[$n] | strings) | .[0] // empty' "$OUT/manifest-before"
+}
+
+# lockfile_node_direct INDEX: the manifest names the package on the target's major (a range with no
+# number in it, such as "*", takes any). One on another major is the project's own and is not moved.
+lockfile_node_direct() {
+  local range first target=${LF_VERSIONS[$1]}
+  range=$(lockfile_node_range "${LF_NAMES[$1]}") || return 1
+  case "$range" in npm:* | workspace:* | file:* | link:* | git* | http* | */*) return 1 ;; esac
+  first=${range#"${range%%[0-9]*}"}
+  first=${first%%[!0-9]*}
+  [ -z "$first" ] || [ "$first" = "${target%%.*}" ]
+}
+
+# lockfile_node_move INDEX...: the tool's own command for packages the manifest names.
+lockfile_node_move() {
+  local i specs=() range prefix
+  for i in "$@"; do
+    if [ "$LF_FLAVOUR" = berry ]; then
+      # Berry writes the range it is given, so the manifest's own operator is kept.
+      range=$(lockfile_node_range "${LF_NAMES[$i]}")
+      case "$range" in "~"*) prefix="~" ;; [0-9]*) prefix="" ;; *) prefix="^" ;; esac
+      specs+=("${LF_NAMES[$i]}@$prefix${LF_VERSIONS[$i]}")
+    else
+      specs+=("${LF_NAMES[$i]}@${LF_VERSIONS[$i]}")
+    fi
+  done
+  case "$LF_FLAVOUR" in
+    npm) lockfile_node_exec npm install --package-lock-only --ignore-scripts --no-audit --no-fund -- "${specs[@]}" ;;
+    pnpm) lockfile_node_exec pnpm update --lockfile-only --ignore-scripts --ignore-pnpmfile -- "${specs[@]}" ;;
+    yarn) lockfile_node_exec yarn upgrade --ignore-scripts --ignore-engines --non-interactive --no-progress -- "${specs[@]}" ;;
+    berry) lockfile_node_exec yarn up --mode=update-lockfile -- "${specs[@]}" ;;
+  esac
+}
+
+# lockfile_node_pins INDEX...: $OUT/pins.json, the override entries `{key, value, name, major}` for
+# these updates, from the lockfile as it is now. npm and pnpm key an override to the target's major,
+# Berry to each descriptor that resolves to an older copy, Yarn 1 (which keys by path only) to the
+# whole name when the lockfile has no other major of it, else to each package that asks for an old copy.
+lockfile_node_pins() {
+  local i name version major value stale others
+  : >"$OUT/pins.tsv"
+  if [ "$LF_FLAVOUR" = yarn ] || [ "$LF_FLAVOUR" = berry ]; then
+    awk "$LF_AWK_YARN_GRAPH" "$OUT/lock-now" >"$OUT/yarn-graph"
+  fi
+  for i in "$@"; do
+    name=${LF_NAMES[$i]} version=${LF_VERSIONS[$i]} major=${LF_VERSIONS[$i]%%.*} value=${LF_VERSIONS[$i]}
+    stale=$(lockfile_node_versions stale "$i" "$OUT/lock-set" | tr '\n' ' ')
+    others=$(lockfile_node_versions others "$i" "$OUT/lock-set")
+    case "$LF_FLAVOUR" in
+      npm)
+        # npm refuses an override of a dependency of the project unless it says "the same as mine".
+        if lockfile_node_direct "$i"; then value="\$$name"; fi
+        printf '%s\t%s\t%s\t%s\t%s\n' "$name@^$major" "$value" "$name" "$major" "$version" >>"$OUT/pins.tsv"
+        ;;
+      pnpm) printf '%s\t%s\t%s\t%s\n' "$name@^$major" "$value" "$name" "$major" >>"$OUT/pins.tsv" ;;
+      berry)
+        awk -F '\t' -v name="$name" -v stale=" $stale" -v value="$value" -v major="$major" '
+          $1 == "D" && index($2, name "@npm:") == 1 && index(stale, " " $3 " ") { print $2 "\t" value "\t" name "\t" major }' \
+          "$OUT/yarn-graph" >>"$OUT/pins.tsv"
+        ;;
+      yarn)
+        if [ -z "$others" ]; then
+          printf '%s\t%s\t%s\t%s\n' "**/$name" "$value" "$name" "$major" >>"$OUT/pins.tsv"
+        else
+          awk -F '\t' -v name="$name" -v stale=" $stale" -v value="$value" -v major="$major" '
+            $1 == "D" && index($2, name "@") == 1 && index(stale, " " $3 " ") { old[$2] = 1 }
+            $1 == "P" && $3 == name && ((name "@" $4) in old) { print "**/" $2 "/" name "\t" value "\t" name "\t" major }' \
+            "$OUT/yarn-graph" | sort -u >>"$OUT/pins.tsv"
+        fi
+        ;;
+    esac
+  done
+  jq -Rn '[inputs | split("\t") | {key: .[0], value: .[1], name: .[2], major: .[3], version: .[4]}]' "$OUT/pins.tsv" >"$OUT/pins.json"
+}
+
+# lockfile_node_manifest BASE [exact]: the manifest becomes BASE with the entries of $OUT/pins.json in
+# the table the tool reads, in BASE's own indentation. An entry the project already had for the same
+# package on the same major is replaced, so that it cannot keep the old version. With `exact`, a
+# dependency of the project that an entry refers to ("$name", npm) is itself set to the version.
+lockfile_node_manifest() {
+  local table style=(--indent 2) indent exact=${2:-no}
+  case "$LF_FLAVOUR" in
+    npm) table='["overrides"]' ;;
+    pnpm) table='["pnpm","overrides"]' ;;
+    *) table='["resolutions"]' ;;
+  esac
+  indent=$(sed -n '/^[ \t]\+"/{s/".*//;p;q}' "$1")
+  case "$indent" in
+    $'\t'*) style=(--tab) ;;
+    "    ") style=(--indent 4) ;;
+  esac
+  jq "${style[@]}" --argjson path "$table" --slurpfile pins "$OUT/pins.json" --arg exact "$exact" '
+    def same($major): type == "string" and (startswith("$") or ((capture("^[^0-9]*(?<m>[0-9]+)") | .m) // "") == $major);
+    reduce $pins[0][] as $pin (.;
+      setpath($path;
+        ((getpath($path) // {})
+         | with_entries(select((((.key == $pin.name) or (.key == "**/" + $pin.name) or (.key | startswith($pin.name + "@")))
+             and (.value | same($pin.major))) | not))
+         | .[$pin.key] = $pin.value))
+      | if $exact == "exact" and ($pin.value | startswith("$")) then
+          reduce ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies") as $t (.;
+            if (.[$t] | type) == "object" and (.[$t] | has($pin.name)) then .[$t][$pin.name] = $pin.version else . end)
+        else . end)' "$1" >"$OUT/manifest-pinned" &&
+    lockfile_write "$LF_MANIFEST" "$OUT/manifest-pinned"
+}
+
+# lockfile_node_workspace_pin: pnpm 11 and later reads overrides from pnpm-workspace.yaml only. For
+# one install the file (made where there is none) holds the workspace's own overrides and the pins;
+# lockfile_node_workspace_restore puts it back as it was.
+LF_WORKSPACE=""
+LF_WORKSPACE_WAS=""
+lockfile_node_workspace_pin() {
+  local merged rc
+  LF_WORKSPACE=pnpm-workspace.yaml
+  if [ "$LF_DIR" != . ]; then LF_WORKSPACE=$LF_DIR/pnpm-workspace.yaml; fi
+  lockfile_node_pnpm_output pnpm config get overrides --json || return 1
+  jq -e 'type == "object"' "$OUT/pnpm-out" >/dev/null 2>&1 || printf '{}' >"$OUT/pnpm-out"
+  merged=$(jq -c --slurpfile pins "$OUT/pins.json" '. + ([$pins[0][] | {(.key): .value}] | add)' "$OUT/pnpm-out")
+  : >"$OUT/workspace-before"
+  if sandbox_op test ! -e "$LF_WORKSPACE" -a ! -L "$LF_WORKSPACE"; then
+    LF_WORKSPACE_WAS=absent
+  else
+    lockfile_read "$LF_WORKSPACE" "$OUT/workspace-before"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then lockfile_failed "pnpm-workspace.yaml is not a plain file inside the repository, so nothing was changed"; fi
+    LF_WORKSPACE_WAS=present
+  fi
+  {
+    awk '/^overrides[ \t]*:/ { skip = 1; next } skip && (/^[ \t#]/ || /^\r?$/) { next } { skip = 0; print }' "$OUT/workspace-before"
+    printf '\noverrides: %s\n' "$merged"
+  } >"$OUT/workspace-pinned"
+  lockfile_write "$LF_WORKSPACE" "$OUT/workspace-pinned" || lockfile_failed "pnpm-workspace.yaml could not be written, so nothing was changed"
+}
+
+lockfile_node_workspace_restore() {
+  if [ "$LF_WORKSPACE_WAS" = absent ]; then
+    sandbox_op rm -f -- "$LF_WORKSPACE"
+  else
+    lockfile_write "$LF_WORKSPACE" "$OUT/workspace-before"
+  fi
+}
+
+# lockfile_node_exact INDEX...: Berry resolves a descriptor it is given back to the newest version of
+# its range, so a descriptor of these packages that ended above the version asked for is set to it
+# (`yarn set resolution`, which writes the lockfile only). It installs, so it does so into
+# node_modules, which is not a change of the repository.
+lockfile_node_exact() {
+  local i descriptor listed version
+  [ "$LF_FLAVOUR" = berry ] || return 0
+  for i in "$@"; do
+    lockfile_node_read
+    awk "$LF_AWK_YARN_GRAPH" "$OUT/lock-now" >"$OUT/yarn-graph"
+    version=${LF_VERSIONS[$i]}
+    awk -F '\t' -v name="${LF_NAMES[$i]}" -v want="$version" -v major="${version%%.*}" '
+      $1 == "D" && index($2, name "@npm:") == 1 && $3 != want { split($3, v, "."); if (v[1] == major) print $2 }' \
+      "$OUT/yarn-graph" >"$OUT/berry-newer"
+    lockfile_node_versions stale "$i" "$OUT/lock-set" >"$OUT/berry-stale"
+    while IFS= read -r descriptor; do
+      listed=$(awk -F '\t' -v d="$descriptor" '$1 == "D" && $2 == d { print $3; exit }' "$OUT/yarn-graph")
+      if grep -qxF -- "$listed" "$OUT/berry-stale"; then continue; fi
+      lockfile_node_exec env YARN_NODE_LINKER=node-modules yarn set resolution "$descriptor" "npm:$version" || return 1
+    done <"$OUT/berry-newer"
+  done
+}
+
+# lockfile_node_install: the tool's install of the manifest as it now is, the lockfile only where the
+# tool can.
+lockfile_node_install() {
+  case "$LF_FLAVOUR" in
+    npm) lockfile_node_exec npm install --package-lock-only --ignore-scripts --no-audit --no-fund ;;
+    yarn) lockfile_node_exec yarn install --ignore-scripts --ignore-engines --non-interactive --no-progress ;;
+    berry) lockfile_node_exec yarn install --mode=update-lockfile ;;
+    pnpm) lockfile_node_exec pnpm install --lockfile-only --ignore-scripts --ignore-pnpmfile --no-frozen-lockfile ;;
+  esac
+}
+
+# lockfile_node_pnpm_output ARGV...: what a pnpm command printed on standard output, in $OUT/pnpm-out.
+lockfile_node_pnpm_output() {
+  local rc
+  STEP_ERR_LOG="$OUT/pnpm-err"
+  lockfile_node_exec "$@"
+  rc=$?
+  STEP_ERR_LOG=""
+  cp "$OUT/step-$N.log" "$OUT/pnpm-out"
+  if [ "$rc" -ne 0 ]; then LAST_EXCERPT=$(cat "$OUT/pnpm-err" "$OUT/pnpm-out" | tail -c "$LOCKFILE_EXCERPT_CHARS"); fi
+  return "$rc"
+}
+
+# lockfile_node_moves: the whole sequence. Stops at the first command that does not pass.
+lockfile_node_moves() {
+  local i direct=() moving kept
+  LF_OVERRIDES='[]' LF_NOTE=""
+  lockfile_node_stale
+  cp "$OUT/lock-set.versions" "$OUT/set-before.versions"
+  if [ "${#LF_STALE[@]}" -eq 0 ]; then
+    for i in "${!LF_NAMES[@]}"; do
+      if ! lockfile_names "${LF_NAMES[$i]}" "${LF_VERSIONS[$i]}" &&
+        [ -n "$(lockfile_node_versions others "$i" "$OUT/lock-set")" ]; then
+        lockfile_failed "the lockfile holds no version of ${LF_NAMES[$i]} below ${LF_VERSIONS[$i]} on major ${LF_VERSIONS[$i]%%.*}, so nothing was changed (a package is never moved to another major)"
+      fi
+    done
+    return 0
+  fi
+
+  for i in "${LF_STALE[@]}"; do
+    if lockfile_node_direct "$i"; then direct+=("$i"); fi
+  done
+  if [ "${#direct[@]}" -gt 0 ]; then
+    lockfile_node_move "${direct[@]}" || return 0
+    lockfile_node_exact "${direct[@]}" || return 0
+    lockfile_node_stale
+  fi
+  if [ "${#LF_STALE[@]}" -eq 0 ]; then return 0; fi
+
+  # The manifest as the tool's own command left it: what is put back after the pinned install.
+  if ! lockfile_read "$LF_MANIFEST" "$OUT/manifest-moved"; then lockfile_failed "$LF_MANIFEST could not be read after the command"; fi
+  if [ "$LF_FLAVOUR" = pnpm ]; then
+    lockfile_node_pnpm_output pnpm --version || return 0
+    LF_PNPM_MAJOR=$(grep -E '^[0-9]+[.][0-9]+[.][0-9]+' "$OUT/pnpm-out" | tail -n 1)
+    LF_PNPM_MAJOR=${LF_PNPM_MAJOR%%.*}
+    case "$LF_PNPM_MAJOR" in '' | *[!0-9]*) lockfile_failed "the version of pnpm could not be read, so nothing was changed" ;; esac
+  fi
+
+  moving=("${LF_STALE[@]}")
+  lockfile_node_pins "${moving[@]}"
+  if [ "$LF_FLAVOUR" = pnpm ] && [ "$LF_PNPM_MAJOR" -ge 11 ]; then
+    lockfile_node_workspace_pin || return 0
+    lockfile_node_install || return 0
+    lockfile_node_workspace_restore || lockfile_failed "pnpm-workspace.yaml could not be put back, so the result was not used"
+    lockfile_node_install || return 0
+  else
+    lockfile_node_manifest "$OUT/manifest-moved" exact || lockfile_failed "the manifest could not be written, so nothing was run"
+    lockfile_node_install || return 0
+    lockfile_write "$LF_MANIFEST" "$OUT/manifest-moved" || lockfile_failed "$LOCKFILE_RESTORE_SENTENCE"
+    lockfile_node_install || return 0
+    lockfile_node_exact "${moving[@]}" || return 0
+  fi
+  lockfile_node_stale
+  if [ "${#LF_STALE[@]}" -eq 0 ]; then return 0; fi
+
+  # Some dependent's range does not allow the version: only an override that stays can move it.
+  if [ "$LF_FLAVOUR" = pnpm ] && [ "$LF_PNPM_MAJOR" -ge 11 ]; then
+    i=${LF_STALE[0]}
+    lockfile_failed "a dependency of this project asks for a range of ${LF_NAMES[$i]} that does not allow ${LF_VERSIONS[$i]}, and pnpm $LF_PNPM_MAJOR keeps overrides in pnpm-workspace.yaml, which this runner may not change. Add an override there, or update the package that depends on ${LF_NAMES[$i]}"
+  fi
+  kept=("${LF_STALE[@]}")
+  lockfile_node_pins "${kept[@]}"
+  lockfile_node_manifest "$OUT/manifest-moved" exact || lockfile_failed "the manifest could not be written, so nothing was run"
+  lockfile_node_install || return 0
+  # The project's own range goes back to what the tool wrote; the lockfile keeps the version.
+  lockfile_node_manifest "$OUT/manifest-moved" || lockfile_failed "the manifest could not be written, so nothing was run"
+  lockfile_node_install || return 0
+  for i in "${kept[@]}"; do printf '%s\t%s\n' "${LF_NAMES[$i]}" "${LF_VERSIONS[$i]}"; done >"$OUT/overrides.tsv"
+  LF_OVERRIDES=$(jq -Rnc '[inputs | split("\t") | {name: .[0], version: .[1]}]' "$OUT/overrides.tsv")
+  LF_NOTE="package.json now overrides $(jq -r '[.[] | "\(.name) to \(.version)"] | join(", ")' <<<"$LF_OVERRIDES"), because a dependency asks for a range that does not allow it; check that it still works."
+}
+
+# lockfile_node_check: no older copy of a requested package is left on its major, and no copy of
+# another major is gone.
+lockfile_node_check() {
+  local i left gone
+  lockfile_node_index "$OUT/lock-set"
+  for i in "${!LF_NAMES[@]}"; do
+    if [ "$SECONDS" -ge "$DEADLINE" ]; then lockfile_failed "$LOCKFILE_CLOCK_SENTENCE"; fi
+    left=$(lockfile_node_versions stale "$i" "$OUT/lock-set" | head -n 1)
+    if [ -n "$left" ]; then
+      lockfile_failed "${LF_NAMES[$i]} is still at $left after the command, below ${LF_VERSIONS[$i]}: something in the project holds it there, such as an override, a resolution or pnpm-workspace.yaml"
+    fi
+    gone=$(comm -23 <(lockfile_node_versions others "$i" "$OUT/set-before") <(lockfile_node_versions others "$i" "$OUT/lock-set") | head -n 1)
+    if [ -n "$gone" ]; then
+      lockfile_failed "moving ${LF_NAMES[$i]} to ${LF_VERSIONS[$i]} would also have moved its copy at $gone, another major, so the result was not used"
+    fi
+  done
 }
 
 lockfile_command_python() {
@@ -3030,9 +3417,10 @@ lockfile_body() {
   printf '%s' "$2" >"$OUT/lockfile-excerpt"
   printf '%s' "$3" >"$OUT/lockfile-error"
   jq -nc --slurpfile files "$OUT/lockfile-files.json" --arg status "$1" --rawfile excerpt "$OUT/lockfile-excerpt" \
-    --rawfile runner_error "$OUT/lockfile-error" --argjson version "$RUNNER_VERSION" \
+    --rawfile runner_error "$OUT/lockfile-error" --argjson version "$RUNNER_VERSION" --argjson overrides "$LF_OVERRIDES" \
     '{schema: 1, status: $status, files: $files[0], excerpt: $excerpt, runner: $version}
-     + (if $runner_error == "" then {} else {runner_error: $runner_error} end)' >"$OUT/lockfile-result.json"
+     + (if $runner_error == "" then {} else {runner_error: $runner_error} end)
+     + (if $status == "ok" and ($overrides | length) > 0 then {overrides: $overrides} else {} end)' >"$OUT/lockfile-result.json"
   gzip -c -n "$OUT/lockfile-result.json" >"$OUT/lockfile-result.json.gz"
 }
 
@@ -3131,6 +3519,7 @@ lockfile_run_steps() {
   LAST_STATUS=pass LAST_RC=0 LAST_EXCERPT="" LAST_LIMIT=""
   for step in "${LF_STEPS[@]}"; do
     case "$step" in
+      node-moves) lockfile_node_moves ;;
       "run "*)
         [ "$LAST_STATUS" = pass ] || continue
         mapfile -d '' -t STEP_ARGV <"$OUT/lf-step-${step#run }"
@@ -3315,6 +3704,8 @@ lockfile_main() {
     fi
   done
 
+  case "$LF_TOOL" in npm | pnpm | yarn) lockfile_node_check ;; esac
+
   # Only now, so that nothing of the old lockfile can answer for what the tool wrote.
   if ! lockfile_restore_parts; then lockfile_failed "the lockfile the command left could not be read for the check"; fi
 
@@ -3339,6 +3730,12 @@ lockfile_main() {
   if [ "$manifest_changed" = yes ]; then LF_PATHS_OUT+=("$LF_MANIFEST"); LF_B64_OUT+=("$OUT/manifest-after.b64"); fi
   if [ "${#LF_PATHS_OUT[@]}" -eq 0 ]; then
     lockfile_report unchanged "the lockfile already lists every package at the version asked for" ""
+  fi
+  if [ -n "$LF_NOTE" ]; then
+    # The sentence about the override is kept whole; the tool's output takes what is left.
+    local room=$((LOCKFILE_EXCERPT_CHARS - ${#LF_NOTE} - 1))
+    if [ "${#LAST_EXCERPT}" -gt "$room" ]; then LAST_EXCERPT=${LAST_EXCERPT: -$room}; fi
+    lockfile_report ok "$LF_NOTE"$'\n'"$LAST_EXCERPT"
   fi
   lockfile_report ok "$LAST_EXCERPT"
 }

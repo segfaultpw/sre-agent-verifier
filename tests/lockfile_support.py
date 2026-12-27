@@ -19,8 +19,13 @@ LOCKFILE_PATH = "/webhooks/verifier/lockfiles/l1/SIGSECRET/bootstrap"
 STUB = r"""#!/usr/bin/env bash
 tool=${0##*/}
 mkdir -p "$FAKE_DIR"
+if [ "$1" = --version ]; then echo "${FAKE_PNPM_VERSION:-10.0.0}"; exit 0; fi
+if [ "$1 $2 $3" = "config get overrides" ]; then echo "${FAKE_PNPM_OVERRIDES:-}"; exit 0; fi
 n=1
 while [ -e "$FAKE_DIR/$tool-$n.argv" ]; do n=$((n + 1)); done
+# What the manifest and the workspace file held when the tool was started.
+[ ! -f "${FAKE_MANIFEST_NAME:-package.json}" ] || cp "${FAKE_MANIFEST_NAME:-package.json}" "$FAKE_DIR/$tool-$n.manifest"
+[ ! -f pnpm-workspace.yaml ] || cp pnpm-workspace.yaml "$FAKE_DIR/$tool-$n.workspace"
 printf '%s\n' "$@" >"$FAKE_DIR/$tool-$n.argv"
 env >"$FAKE_DIR/$tool-$n.env"
 pwd >"$FAKE_DIR/$tool-$n.cwd"
@@ -210,36 +215,34 @@ def fixtures():
         "npm-transitive": dict(
             eco="npm", tool="npm", lock="package-lock.json", manifest="package.json", dir="",
             before=npm_lock("1.0.0"), after=npm_lock("1.2.0"), updates=[("leaf", "1.2.0")],
-            calls=[
-                ["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund", "--", "leaf@1.2.0"],
-                ["uninstall", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund", "--", "leaf"],
-            ],
+            calls=[["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"]] * 2,
         ),
         "npm-scoped-two-in-a-subdirectory": dict(
             eco="npm", tool="npm", lock="package-lock.json", manifest="package.json", dir="web/app",
             before=npm_lock_multi([("@scope/leaf", "1.0.0"), ("Other_Pkg.js", "1.0.0")]),
-            after=npm_lock_multi([("@scope/leaf", "1.2.0"), ("Other_Pkg.js", "2.0.0-rc.1+build.5")]),
-            updates=[("@scope/leaf", "1.2.0"), ("Other_Pkg.js", "2.0.0-rc.1+build.5")],
+            after=npm_lock_multi([("@scope/leaf", "1.2.0"), ("Other_Pkg.js", "1.9.0-rc.1+build.5")]),
+            updates=[("@scope/leaf", "1.2.0"), ("Other_Pkg.js", "1.9.0-rc.1+build.5")],
             manifest_text='{"name": "app", "devDependencies": {"@scope/leaf": "^1.0.0"}}\n',
-            calls=[
-                ["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund", "--", "@scope/leaf@1.2.0", "Other_Pkg.js@2.0.0-rc.1+build.5"],
-                ["uninstall", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund", "--", "Other_Pkg.js"],
-            ],
+            # Only the manifest's own is named; the stand-in's lockfile moves both.
+            calls=[["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund", "--", "@scope/leaf@1.2.0"]],
         ),
         "pnpm": dict(
             eco="npm", tool="pnpm", lock="pnpm-lock.yaml", manifest="package.json", dir="",
             before=pnpm_lock("1.0.0"), after=pnpm_lock("1.2.0"), updates=[("leaf", "1.2.0")],
+            manifest_text='{"name": "app", "dependencies": {"leaf": "^1.0.0"}}\n',
             calls=[["update", "--lockfile-only", "--ignore-scripts", "--ignore-pnpmfile", "--", "leaf@1.2.0"]],
         ),
         "yarn-v1": dict(
             eco="npm", tool="yarn", lock="yarn.lock", manifest="package.json", dir="",
             before=yarn1_lock("1.0.0"), after=yarn1_lock("1.2.0"), updates=[("leaf", "1.2.0")],
+            manifest_text='{"name": "app", "dependencies": {"leaf": "^1.0.0"}}\n',
             calls=[["upgrade", "--ignore-scripts", "--ignore-engines", "--non-interactive", "--no-progress", "--", "leaf@1.2.0"]],
         ),
         "yarn-berry": dict(
             eco="npm", tool="yarn", lock="yarn.lock", manifest="package.json", dir="",
             before=yarn_berry_lock("1.0.0"), after=yarn_berry_lock("1.2.0"), updates=[("leaf", "1.2.0")],
-            calls=[["up", "--recursive", "--mode=update-lockfile", "--", "leaf@1.2.0"]],
+            manifest_text='{"name": "app", "dependencies": {"leaf": "^1.0.0"}}\n',
+            calls=[["up", "--mode=update-lockfile", "--", "leaf@^1.2.0"]],
         ),
         "go": dict(
             eco="Go", tool="go", lock="go.mod", manifest="go.sum", dir="",

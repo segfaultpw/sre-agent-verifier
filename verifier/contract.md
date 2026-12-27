@@ -762,26 +762,51 @@ each update, and `--` ends the options wherever the tool has it:
 
 | Lockfile | Ecosystem | Command (argument vector) |
 | --- | --- | --- |
-| `package-lock.json` | `npm` | `npm install --package-lock-only --ignore-scripts --no-audit --no-fund -- <specs>`, then, for the packages the manifest does not name itself, `npm uninstall --package-lock-only --ignore-scripts --no-audit --no-fund -- <names>` |
-| `yarn.lock` (Yarn 1) | `npm` | `yarn upgrade --ignore-scripts --ignore-engines --non-interactive --no-progress -- <specs>` |
-| `yarn.lock` (Berry) | `npm` | `yarn up --recursive --mode=update-lockfile -- <specs>` |
-| `pnpm-lock.yaml` | `npm` | `pnpm update --lockfile-only --ignore-scripts --ignore-pnpmfile -- <specs>` |
+| `package-lock.json` | `npm` | a sequence, see "npm, Yarn and pnpm" below |
+| `yarn.lock` (Yarn 1 and Berry) | `npm` | a sequence, see below |
+| `pnpm-lock.yaml` | `npm` | a sequence, see below |
 | `go.mod` (with the `go.sum` beside it) | `Go` | `go get -- <name>@v<version>...`, then `go mod tidy` |
 | `mix.lock` | `Hex` | `mix deps.update -- <names>` (the version comes from the manifest's constraint) |
 | `composer.lock` | `Packagist` | `composer update --no-scripts --no-plugins --no-install --no-interaction --no-progress --ignore-platform-reqs --with-dependencies --with <name>:<version>... -- <names>` |
 
 The Yarn flavour is read from the lockfile as cloned (`__metadata:` is Berry, `# yarn lockfile v1` is Yarn 1;
-anything else is refused). `npm install` makes a package the manifest does not name a direct dependency of
-the project, so those packages are uninstalled again in the second command: the lockfile keeps the version it
-was moved to and the manifest is back as it was. **A package counts as the manifest's own when any table that
-declares a dependency of the project names it: `dependencies`, `devDependencies`, `optionalDependencies`,
-`peerDependencies`, or the list `bundleDependencies` or `bundledDependencies`.** Such a package is never
-uninstalled (an uninstall would take its declaration out of the manifest with it), and its range follows the
-move like a direct dependency's. A package no dependent can use at the requested version is
-gone from the lockfile after it, and the check in step 7 reports it. For a package the manifest does name,
-the manifest's range follows (npm and Yarn 1 write it). Yarn 1 has no lockfile-only mode and installs into
-`node_modules/`, which step 6 allows. When a second command exists (npm, Go) it runs only when the first
-passed.
+anything else is refused). Yarn 1 has no lockfile-only mode and installs into `node_modules/`, which step 6
+allows. When a second command exists (Go) it runs only when the first passed.
+
+#### npm, Yarn and pnpm
+
+A vulnerable package is usually one that only another package asks for, and none of these tools moves such a
+package to an exact version by naming it (`npm install` adds it to the project, pnpm 11 and later answers
+`ERR_PNPM_UPDATE_VERSION_ON_INDIRECT_DEP`, `yarn up --recursive` takes no version). The runner reads which
+requested packages the lockfile holds **older on the target's major** (the "old copies"; a copy on another major
+is never a reason to move anything) and then, stopping at the first command that fails:
+
+1. A package the manifest names (`dependencies`, `devDependencies`, `optionalDependencies` or
+   `peerDependencies`) on the target's major is moved with the tool's own command, and the manifest's range
+   follows: `npm install --package-lock-only --ignore-scripts --no-audit --no-fund -- <specs>`,
+   `pnpm update --lockfile-only --ignore-scripts --ignore-pnpmfile -- <specs>`,
+   `yarn upgrade --ignore-scripts --ignore-engines --non-interactive --no-progress -- <specs>` (Yarn 1), or
+   `yarn up --mode=update-lockfile -- <name>@<operator><version>` (Berry, keeping the range's `^`, `~` or
+   exact form). One the manifest names on another major is the project's own and is not moved.
+2. What still holds an old copy is pinned for one install and then released: an override keyed
+   `<name>@^<major>` (npm `overrides`; pnpm 10 and earlier `pnpm.overrides`; pnpm 11 and later
+   `pnpm-workspace.yaml`, which the file is restored to or removed from afterwards, after reading the
+   workspace's own overrides with `pnpm config get overrides --json`), a Yarn Berry `resolutions` entry for
+   each descriptor that holds an old copy, or a Yarn 1 `resolutions` entry `**/<name>` (`**/<parent>/<name>`
+   when the lockfile also holds another major). The install is `npm install --package-lock-only ...`,
+   `pnpm install --lockfile-only --ignore-scripts --ignore-pnpmfile --no-frozen-lockfile`,
+   `yarn install --ignore-scripts --ignore-engines --non-interactive --no-progress` or
+   `yarn install --mode=update-lockfile`. The manifest is then put back and installed again: where every
+   dependent's range allows the version, the lockfile keeps it and the manifest is unchanged. Berry resolves a
+   released descriptor to the newest version of its range, so it is set to the version asked for with
+   `yarn set resolution <descriptor> npm:<version>`.
+3. A package some dependent's range does not allow is left pinned: **the override or resolution stays in
+   `package.json`**, naming exactly that package at that version. The result says so (`overrides`, and the
+   first sentence of `excerpt`). pnpm 11 and later keeps overrides in `pnpm-workspace.yaml`, which the runner
+   may not return, so there the run is `failed` and says that a dependency's range does not allow the version.
+4. Afterwards, besides step 7, no old copy of a requested package may remain and no copy on another major may
+   have disappeared; either is a `failed`. A package the lockfile holds only on other majors than the
+   target's is a `failed` ("never moved to another major").
 
 ### The kinds of version 6
 
@@ -1006,9 +1031,13 @@ The result, `PUT` once to `result_url` as `Content-Type: application/json` with 
   "files": [{"path": "web/package-lock.json", "content_base64": "..."}],
   "excerpt": "the tail of the tool's output",
   "runner": 6,
-  "runner_error": "only when the runner could not do it"
+  "runner_error": "only when the runner could not do it",
+  "overrides": [{"name": "left-pad", "version": "1.3.0"}]
 }
 ```
+
+`overrides` is present only on an `ok` result of npm, Yarn or pnpm whose `package.json` now holds an override or
+resolution (the packages it names). A reader may ignore it; the `excerpt` begins with the same sentence.
 
 `runner` is the number of the runner's version, not the object the other modes send. The platform's reader
 takes `schema` 1, one of the three `status` words and a `files` list of at most two entries whose `path` is

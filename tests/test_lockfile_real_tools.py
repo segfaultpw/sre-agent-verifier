@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 
 from lockfile_support import LOCKFILE_PATH, LockfileCase
@@ -23,6 +24,17 @@ from session_support import GIT_ENV, git
 
 def have(*tools):
     return all(shutil.which(tool) for tool in tools)
+
+
+def version_of(tool):
+    """The version of a tool that runs here as the tests run it: with an empty home and no registry, so a
+    launcher that would first download the tool counts as not there."""
+    if not shutil.which(tool):
+        return ""
+    with tempfile.TemporaryDirectory() as home:
+        env = dict(os.environ, HOME=home, XDG_CACHE_HOME=home, XDG_DATA_HOME=home, npm_config_registry="http://127.0.0.1:1/", COREPACK_NPM_REGISTRY="http://127.0.0.1:1/", COREPACK_ENABLE_DOWNLOAD_PROMPT="0")
+        probe = subprocess.run([tool, "--version"], capture_output=True, text=True, timeout=200, env=env, cwd=home)
+    return probe.stdout.strip().splitlines()[-1] if probe.returncode == 0 and probe.stdout.strip() else ""
 
 
 class RealToolCase(LockfileCase):
@@ -57,6 +69,9 @@ class NodeToolCase(RealToolCase):
             "npm_config_registry": self.registry.url(),
             "npm_config_cache": str(self.cache),
             "npm_config_update_notifier": "false",
+            # pnpm 11 and later reads its own variables, not npm's.
+            "pnpm_config_registry": self.registry.url(),
+            "pnpm_config_minimum_release_age": "0",
             "HOME": str(self.home),
         }
         self.step = ["%s=%s" % (k, v) for k, v in self.tool_env.items() if k != "HOME"]
@@ -91,16 +106,25 @@ class NpmTest(NodeToolCase):
         self.assertEqual(lock["packages"][""]["dependencies"], {"app-dep": "^1.0.0"})
 
     def test_a_package_the_manifest_names_moves_in_both_and_the_range_follows(self):
-        self.registry.publish("leaf", "2.0.0")
-        self.baseline({"leaf": "^1.0.0"})
+        self.baseline({"leaf": "~1.0.0"})
         self.registry.publish("leaf", "1.2.0")
-        platform, done = self.run_real(dict(self.fx("package-lock.json"), updates=[("leaf", "2.0.0")]), self.step)
+        platform, done = self.run_real(self.fx("package-lock.json"), self.step)
         self.assertRunnerOk(done)
         report = platform.body("result.json")
         self.assertEqual(report["status"], "ok", json.dumps(report)[:1500])
         self.assertEqual(sorted(f["path"] for f in report["files"]), ["package-lock.json", "package.json"])
-        self.assertEqual(json.loads(self.file_of(report, "package.json"))["dependencies"], {"leaf": "^2.0.0"})
-        self.assertEqual(json.loads(self.file_of(report, "package-lock.json"))["packages"]["node_modules/leaf"]["version"], "2.0.0")
+        self.assertEqual(json.loads(self.file_of(report, "package.json"))["dependencies"], {"leaf": "^1.2.0"})
+        self.assertEqual(json.loads(self.file_of(report, "package-lock.json"))["packages"]["node_modules/leaf"]["version"], "1.2.0")
+        self.assertNotIn("overrides", report)
+
+    def test_a_direct_package_is_never_moved_to_another_major(self):
+        self.registry.publish("leaf", "2.0.0")
+        self.baseline({"leaf": "^1.0.0"})
+        platform, done = self.run_real(dict(self.fx("package-lock.json"), updates=[("leaf", "2.0.0")]), self.step)
+        self.assertRunnerOk(done)
+        report = platform.body("result.json")
+        self.assertEqual(report["status"], "failed")
+        self.assertIn("never moved to another major", report["excerpt"])
 
     def test_a_version_the_registry_does_not_have_is_a_failure_with_the_tools_words(self):
         self.baseline({"app-dep": "^1.0.0"})
@@ -201,15 +225,12 @@ class YarnV1Test(NodeToolCase):
         self.assertIn("leaf@", self.file_of(report, "yarn.lock"))
         self.assertIn('version "1.2.0"', self.file_of(report, "yarn.lock"))
         self.assertFalse(os.path.exists(marker), "install scripts are off")
-        self.assertEqual(sorted(f["path"] for f in report["files"]), ["package.json", "yarn.lock"], "Yarn 1 saves the package it was asked for in the manifest")
+        self.assertEqual([f["path"] for f in report["files"]], ["yarn.lock"], "a package the project does not name is not added to package.json")
 
 
-@unittest.skipUnless(have("pnpm", "node"), "needs pnpm")
+@unittest.skipUnless(have("node") and version_of("pnpm"), "needs pnpm itself, not a launcher that would download it")
 class PnpmTest(NodeToolCase):
     def test_pnpm_moves_a_package_in_the_lockfile_only(self):
-        probe = subprocess.run(["pnpm", "--version"], capture_output=True, text=True, timeout=120)
-        if probe.returncode != 0:
-            self.skipTest("pnpm does not run here (a corepack shim with nothing to download?): %s" % probe.stderr[-200:])
         self.project({"app-dep": "^1.0.0"})
         self.tool(["pnpm", "install", "--lockfile-only", "--ignore-scripts"], self.origin, dict(self.tool_env, npm_config_store_dir=str(self.dir / "pnpm-store")))
         self.commit_all("baseline lockfile")
@@ -221,9 +242,6 @@ class PnpmTest(NodeToolCase):
         self.assertIn("leaf@1.2.0", self.file_of(report, "pnpm-lock.yaml"))
 
     def test_a_pnpmfile_of_the_repository_is_not_loaded(self):
-        probe = subprocess.run(["pnpm", "--version"], capture_output=True, text=True, timeout=120)
-        if probe.returncode != 0:
-            self.skipTest("pnpm does not run here: %s" % probe.stderr[-200:])
         store = str(self.dir / "pnpm-store")
         self.project({"app-dep": "^1.0.0"})
         self.tool(["pnpm", "install", "--lockfile-only", "--ignore-scripts"], self.origin, dict(self.tool_env, npm_config_store_dir=store))
@@ -235,6 +253,163 @@ class PnpmTest(NodeToolCase):
         self.assertRunnerOk(done)
         self.assertEqual(platform.body("result.json")["status"], "ok", json.dumps(platform.body("result.json"))[:800])
         self.assertFalse(marker.exists(), "pnpm loaded .pnpmfile.cjs from the repository")
+
+
+class TransitiveScenarios:
+    """A vulnerable package that only another package asks for, with a newer release than the one asked
+    for in the registry, so a command that takes the newest in range is caught. `parent-caret` allows the
+    target, `parent-tilde` does not, `parent-two` is on the other major."""
+
+    lock = None
+    table = None
+
+    def install_argv(self):
+        raise NotImplementedError
+
+    def project_with(self, dependencies, extra=None):
+        for name, spec in (("parent-caret", "^1.0.0"), ("parent-tilde", "~1.0.0")):
+            self.registry.publish(name, "1.0.0", {"leaf": spec})
+        self.registry.publish("parent-two", "1.0.0", {"leaf": "^2.0.0"})
+        self.registry.publish("leaf", "2.0.0")
+        manifest = dict({"name": "app", "version": "1.0.0", "license": "MIT", "dependencies": dependencies}, **(extra or {}))
+        (self.origin / "package.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        (self.origin / ".gitignore").write_text("cache/\nnode_modules/\n.yarn/\n.pnp.*\n")
+        self.tool(self.install_argv(), self.origin, self.tool_env)
+        self.commit_all("baseline lockfile")
+        self.registry.publish("leaf", "1.2.0")
+        self.registry.publish("leaf", "1.3.0")
+
+    def listed(self, report):
+        """The versions of leaf the returned lockfile lists."""
+        text = self.file_of(report, self.lock)
+        if self.lock == "package-lock.json":
+            return sorted({v["version"] for k, v in json.loads(text)["packages"].items() if k.endswith("node_modules/leaf")})
+        if self.lock == "pnpm-lock.yaml":
+            return sorted(set(re.findall(r"^  /?leaf[@/]([0-9.]+)", text, re.M)))
+        return sorted(set(re.findall(r'^"?leaf@.*\n\s+version:? "?([0-9.]+)', text, re.M)))
+
+    def moved(self, dependencies, extra=None):
+        self.project_with(dependencies, extra)
+        platform, done = self.run_real(self.fx(self.lock), self.step, timeout=400)
+        self.assertRunnerOk(done)
+        return platform.body("result.json")
+
+    def returned_manifest(self, report):
+        return json.loads(self.file_of(report, "package.json"))
+
+    def test_a_transitive_package_the_parent_allows_lands_on_the_exact_version_and_the_manifest_stays(self):
+        report = self.moved({"parent-caret": "^1.0.0"})
+        self.assertEqual(report["status"], "ok", json.dumps(report)[:2000])
+        self.assertEqual([f["path"] for f in report["files"]], [self.lock])
+        self.assertEqual(self.listed(report), ["1.2.0"])
+        self.assertNotIn("overrides", report)
+
+    def assert_pinned(self, report):
+        self.assertEqual(report["status"], "ok", json.dumps(report)[:2000])
+        self.assertEqual(sorted(f["path"] for f in report["files"]), sorted([self.lock, "package.json"]))
+        self.assertEqual(report["overrides"], [{"name": "leaf", "version": "1.2.0"}])
+        self.assertTrue(report["excerpt"].startswith("package.json now overrides leaf to 1.2.0"), report["excerpt"][:300])
+        self.assertTrue(self.returned_manifest(report)[self.table[0]], report)
+
+    def test_a_transitive_package_the_parent_holds_back_gets_an_override_and_says_so(self):
+        report = self.moved({"parent-tilde": "^1.0.0"})
+        self.assert_pinned(report)
+        self.assertEqual(self.listed(report), ["1.2.0"])
+
+    def test_the_copy_on_the_other_major_is_left_alone(self):
+        report = self.moved({"parent-caret": "^1.0.0", "parent-two": "^1.0.0"})
+        self.assertEqual(report["status"], "ok", json.dumps(report)[:2000])
+        self.assertEqual([f["path"] for f in report["files"]], [self.lock])
+        self.assertEqual(self.listed(report), ["1.2.0", "2.0.0"])
+
+    def test_a_project_on_the_other_major_keeps_its_own_range(self):
+        report = self.moved({"leaf": "~2.0.0", "parent-caret": "^1.0.0"})
+        self.assertEqual(report["status"], "ok", json.dumps(report)[:2000])
+        self.assertEqual([f["path"] for f in report["files"]], [self.lock])
+        self.assertEqual(self.listed(report), ["1.2.0", "2.0.0"])
+
+    def test_an_old_copy_beside_the_projects_own_is_moved_too(self):
+        report = self.moved({"leaf": "^1.0.0", "parent-tilde": "^1.0.0"})
+        self.assert_pinned(report)
+        self.assertEqual(self.listed(report), ["1.2.0"])
+        self.assertEqual(self.returned_manifest(report)["dependencies"]["parent-tilde"], "^1.0.0")
+
+
+@unittest.skipUnless(have("npm", "node"), "needs npm")
+class NpmTransitiveTest(TransitiveScenarios, NodeToolCase):
+    lock = "package-lock.json"
+    table = ("overrides",)
+
+    def install_argv(self):
+        return ["npm", "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"]
+
+
+class YarnCase(NodeToolCase):
+    def setUp(self):
+        super().setUp()
+        more = {
+            "YARN_CACHE_FOLDER": str(self.dir / "yarn-cache"),
+            "YARN_GLOBAL_FOLDER": str(self.dir / "yarn-global"),
+            "YARN_NPM_REGISTRY_SERVER": self.registry.url().rstrip("/"),
+            "YARN_UNSAFE_HTTP_WHITELIST": "127.0.0.1",
+            "YARN_NPM_MINIMAL_AGE_GATE": "0",
+            "YARN_ENABLE_TELEMETRY": "0",
+        }
+        if not version_of("yarn").startswith("4."):
+            more = {"YARN_CACHE_FOLDER": more["YARN_CACHE_FOLDER"]}
+        self.tool_env.update(more)
+        self.step += ["%s=%s" % (k, v) for k, v in more.items()]
+
+
+@unittest.skipUnless(version_of("yarn").startswith("1."), "needs Yarn 1")
+class YarnV1TransitiveTest(TransitiveScenarios, YarnCase):
+    lock = "yarn.lock"
+    table = ("resolutions",)
+
+    def install_argv(self):
+        return ["yarn", "install", "--ignore-scripts", "--non-interactive", "--no-progress"]
+
+
+@unittest.skipUnless(version_of("yarn").startswith("4."), "needs Yarn Berry as `yarn` on the PATH")
+class YarnBerryTransitiveTest(TransitiveScenarios, YarnCase):
+    lock = "yarn.lock"
+    table = ("resolutions",)
+
+    def install_argv(self):
+        return ["yarn", "install", "--mode=update-lockfile"]
+
+
+@unittest.skipUnless(version_of("pnpm"), "needs pnpm")
+class PnpmTransitiveTest(TransitiveScenarios, NodeToolCase):
+    lock = "pnpm-lock.yaml"
+    table = ("pnpm",)
+
+    def setUp(self):
+        super().setUp()
+        more = {"npm_config_store_dir": str(self.dir / "pnpm-store"), "pnpm_config_store_dir": str(self.dir / "pnpm-store")}
+        self.tool_env.update(more)
+        self.step += ["%s=%s" % (k, v) for k, v in more.items()]
+        self.major = int(version_of("pnpm").split(".")[0])
+
+    def install_argv(self):
+        return ["pnpm", "install", "--lockfile-only", "--ignore-scripts"]
+
+    def assert_pinned(self, report):
+        if self.major < 11:
+            return super().assert_pinned(report)
+        self.assertEqual(report["status"], "failed", json.dumps(report)[:2000])
+        self.assertEqual(report["files"], [])
+        self.assertIn("pnpm-workspace.yaml", report["excerpt"])
+        self.skipTest("pnpm %d keeps overrides in a file the runner may not change" % self.major)
+
+    def test_the_overrides_of_the_workspace_file_still_hold_during_the_move(self):
+        if self.major < 11:
+            self.skipTest("pnpm %d reads overrides from package.json" % self.major)
+        (self.origin / "pnpm-workspace.yaml").write_text("overrides:\n  leaf@^2: 2.0.0\n")
+        report = self.moved({"parent-caret": "^1.0.0", "parent-two": "^1.0.0"})
+        self.assertEqual(report["status"], "ok", json.dumps(report)[:2000])
+        self.assertEqual(self.listed(report), ["1.2.0", "2.0.0"])
+        self.assertIn("leaf@^2", self.file_of(report, "pnpm-lock.yaml"))
 
 
 @unittest.skipUnless(have("go"), "needs go")

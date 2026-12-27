@@ -4,7 +4,7 @@ The runner is the real one, started as an unprivileged process (VERIFIER_ALLOW_U
 package managers are one stand-in on PATH (tests/lockfile_support.py) that records how it was
 started and rewrites the lockfile the way a real tool would, so what is pinned here is everything the
 runner decides: what a bootstrap may carry, the pattern every name and version must match before
-anything is cloned or run, the exact argument vector of every row of the command table, what the tool
+anything is cloned or run, the exact argument vectors of every row of the command table, what the tool
 is and is not given, what it may leave in the tree, what is checked afterwards and what is reported
 (gzip, the status words, the size bounds). tests/test_lockfile_real_tools.py runs the real npm and Go
 against a local registry where the host has them. verifier/test/contract.sh runs the runner inside
@@ -64,20 +64,19 @@ class CommandTableTest(LockfileCase):
         self.assertEqual(raw.strip().count("\n"), 0, "compact JSON")
 
     def test_which_packages_are_the_manifests_own_is_read_from_every_table_that_names_a_dependency(self):
-        install = ["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund", "--", "leaf@1.2.0"]
-        uninstall = ["uninstall", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund", "--", "leaf"]
+        install = ["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"]
+        named = [install + ["--", "leaf@1.2.0"]]
+        pinned = [install, install]
         for text, calls in (
-            ('{"dependencies": {"leaf": "^1.0.0"}}\n', [install]),
-            ('{"devDependencies": {"leaf": "^1.0.0"}}\n', [install]),
-            ('{"optionalDependencies": {"leaf": "^1.0.0"}}\n', [install]),
-            ('{"peerDependencies": {"leaf": "^1.0.0"}}\n', [install]),
-            ('{"bundleDependencies": ["leaf"]}\n', [install]),
-            ('{"bundledDependencies": ["other", "leaf"]}\n', [install]),
-            ('{"bundleDependencies": true}\n', [install, uninstall]),
-            ('{"bundleDependencies": ["leaf-extra"], "peerDependencies": []}\n', [install, uninstall]),
-            ('{"dependencies": {"leaf-extra": "^1.0.0"}, "devDependencies": []}\n', [install, uninstall]),
-            ('{"dependencies": {"a leaf b": "^1.0.0", "x\\ny leaf": "^1"}}\n', [install, uninstall]),
-            ("this is not json\n", [install]),
+            ('{"dependencies": {"leaf": "^1.0.0"}}\n', named),
+            ('{"devDependencies": {"leaf": "~1.0.0"}}\n', named),
+            ('{"optionalDependencies": {"leaf": "^1.0.0"}}\n', named),
+            ('{"peerDependencies": {"leaf": "*"}}\n', named),
+            ('{"dependencies": {"leaf": "^2.0.0"}}\n', pinned),
+            ('{"dependencies": {"leaf": "npm:other@^1.0.0"}}\n', pinned),
+            ('{"dependencies": {"leaf-extra": "^1.0.0"}, "devDependencies": []}\n', pinned),
+            ('{"dependencies": {"a leaf b": "^1.0.0", "x\\ny leaf": "^1"}}\n', pinned),
+            ("this is not json\n", []),
         ):
             with self.subTest(manifest=text.strip()[:60]):
                 self.setUp()
@@ -97,13 +96,13 @@ class CommandTableTest(LockfileCase):
         self.assertEqual(sorted(f["path"] for f in report["files"]), ["package-lock.json", "package.json"])
         self.assertEqual(self.file_of(report, "package.json"), '{"edited": true}\n')
         self.setUp()
-        fx = FIXTURES["npm"]
+        fx = FIXTURES["composer"]
         self.commit_fixture(fx, before=fx["after"])
         platform, done = self.run_lockfile(fx, mode="manifest_only")
         self.assertRunnerOk(done)
         report = self.report(platform)
         self.assertEqual(report["status"], "ok")
-        self.assertEqual([f["path"] for f in report["files"]], ["package.json"])
+        self.assertEqual([f["path"] for f in report["files"]], ["composer.json"])
 
     def test_a_lockfile_that_already_lists_every_package_is_unchanged_and_sends_no_file(self):
         for name in FIXTURES:
@@ -213,7 +212,7 @@ class VersionCheckIsBoundedTest(LockfileCase):
     """What happens after the tool is held to the run's clock and is fast: the check reads a lockfile once, however
     many packages were asked for (a bash loop that read the whole file for each name took minutes)."""
 
-    UPDATES = [("up%d" % n, "2.0.0") for n in range(50)]
+    UPDATES = [("up%d" % n, "1.2.0") for n in range(50)]
 
     def after_the_clone(self, platform):
         """Seconds from the end-of-clone message to the result: the tool (a stand-in here) and everything after it."""
@@ -224,7 +223,7 @@ class VersionCheckIsBoundedTest(LockfileCase):
     def big(self, row, build):
         from lockfile_support import BIG_FILLER_ENTRIES  # noqa: F401
 
-        fx = dict(FIXTURES[row], updates=self.UPDATES, before=build(self.UPDATES, lambda name: "1.0.0"), after=build(self.UPDATES, lambda name: "2.0.0"))
+        fx = dict(FIXTURES[row], updates=self.UPDATES, before=build(self.UPDATES, lambda name: "1.0.0"), after=build(self.UPDATES, lambda name: "1.2.0"))
         self.assertLess(len(fx["after"]), 16_000_000)
         self.assertGreater(len(fx["after"]), 14_000_000)
         return fx
@@ -251,7 +250,7 @@ class VersionCheckIsBoundedTest(LockfileCase):
         self.assertRunnerOk(done)
         report = self.report(platform)
         self.assertEqual(report["status"], "failed")
-        self.assertIn("does not list up0 at 2.0.0", report["excerpt"])
+        self.assertIn("does not list up0 at 1.2.0", report["excerpt"])
         self.assertLess(self.after_the_clone(platform), 20)
 
     def test_a_check_that_outlasts_the_clock_is_a_failure_that_says_so(self):
@@ -366,17 +365,19 @@ class RefusalTest(LockfileCase):
                 self.assertRefused(platform, done)
 
     def test_fifty_packages_are_allowed(self):
-        updates = [("p%d" % n, "1.0.0") for n in range(50)]
+        updates = [("p%d" % n, "1.1.0") for n in range(50)]
         fx = dict(FIXTURES["npm"], updates=updates)
         from lockfile_support import npm_lock_multi
 
+        fx["before"] = npm_lock_multi([(name, "1.0.0") for name, _ in updates])
         fx["after"] = npm_lock_multi(updates)
+        fx["manifest_text"] = json.dumps({"name": "app", "dependencies": {name: "^1.0.0" for name, _ in updates}}) + "\n"
         self.commit_fixture(fx)
         platform, done = self.run_lockfile(fx)
         self.assertRunnerOk(done)
         self.assertEqual(self.report(platform)["status"], "ok")
-        self.assertEqual(len(self.calls("npm")[0]), 7 + 49, "install, four flags, --, fifty packages")
-        self.assertEqual(len(self.calls("npm")[1]), 7 + 49, "uninstall, four flags, --, the fifty packages the manifest does not name")
+        self.assertEqual(len(self.calls("npm")), 1)
+        self.assertEqual(len(self.calls("npm")[0]), 6 + 50, "install, four flags, --, fifty packages")
 
     def test_the_lockfile_must_be_one_the_ecosystem_has_and_its_manifest_must_sit_beside_it(self):
         base = FIXTURES["npm"]
@@ -765,6 +766,69 @@ class YarnFlavourTest(LockfileCase):
         self.assertEqual(report["status"], "failed")
         self.assertIn("neither a Yarn 1 nor a Yarn Berry", report["runner_error"])
         self.assertEqual(self.calls("yarn"), [])
+
+
+class PinSequenceTest(LockfileCase):
+    """What a package only another package asks for is given: an override for one install, written where
+    the tool reads it and then taken away. The real tools' answers are in test_lockfile_real_tools.py."""
+
+    def moved(self, row, manifest=None, step_env=None, extra_files=None, **change):
+        fx = dict(FIXTURES[row], **change)
+        fx["manifest_text"] = manifest if manifest is not None else '{"name": "app"}\n'
+        for name, text in (extra_files or {}).items():
+            (self.origin / name).write_text(text)
+        self.commit_fixture(fx)
+        platform, done = self.run_lockfile(fx, step_env=step_env)
+        self.assertRunnerOk(done)
+        report = self.report(platform)
+        self.assertEqual(report["status"], "ok", json.dumps(report)[:1500])
+        self.assertEqual([f["path"] for f in report["files"]], [fx["lock"]])
+        self.assertNotIn("overrides", report)
+        return fx
+
+    def manifest_at(self, tool, call):
+        return json.loads(self.seen("%s-%d.manifest" % (tool, call)))
+
+    def test_npm_is_given_an_override_keyed_to_the_major_and_the_projects_own_are_kept(self):
+        self.moved("npm-transitive", manifest='{"name": "app", "overrides": {"other": "1.0.0", "leaf": "1.0.0"}}\n')
+        self.assertEqual(self.manifest_at("npm", 1)["overrides"], {"other": "1.0.0", "leaf@^1": "1.2.0"})
+        self.assertEqual(self.manifest_at("npm", 2)["overrides"], {"other": "1.0.0", "leaf": "1.0.0"})
+
+    def test_pnpm_10_is_given_the_override_in_package_json(self):
+        self.moved("pnpm", step_env=["FAKE_PNPM_VERSION=10.4.0"])
+        install = ["install", "--lockfile-only", "--ignore-scripts", "--ignore-pnpmfile", "--no-frozen-lockfile"]
+        self.assertEqual(self.calls("pnpm"), [install, install])
+        self.assertEqual(self.manifest_at("pnpm", 1)["pnpm"], {"overrides": {"leaf@^1": "1.2.0"}})
+        self.assertNotIn("pnpm", self.manifest_at("pnpm", 2))
+
+    def test_pnpm_11_is_given_the_override_in_a_workspace_file_that_is_taken_away(self):
+        self.moved("pnpm", step_env=["FAKE_PNPM_VERSION=12.31.0"])
+        self.assertIn('overrides: {"leaf@^1":"1.2.0"}', self.seen("pnpm-1.workspace"))
+        self.assertNotIn("pnpm", self.manifest_at("pnpm", 1))
+        self.assertIsNone(self.seen("pnpm-2.workspace"))
+
+    def test_pnpm_11_keeps_the_rest_of_a_workspace_file_and_puts_it_back(self):
+        before = "packages:\n  - 'a/*'\noverrides:\n  other: 1.0.0\ncatalog:\n  x: 1.0.0\n"
+        self.moved("pnpm", step_env=["FAKE_PNPM_VERSION=11.2.0", 'FAKE_PNPM_OVERRIDES={"other":"1.0.0"}'], extra_files={"pnpm-workspace.yaml": before})
+        during = self.seen("pnpm-1.workspace")
+        self.assertEqual(during.count("overrides:"), 1, during)
+        self.assertIn('overrides: {"other":"1.0.0","leaf@^1":"1.2.0"}', during)
+        self.assertIn("catalog:\n  x: 1.0.0\n", during)
+        self.assertEqual(self.seen("pnpm-2.workspace"), before)
+
+    def test_yarn_1_names_the_parent_when_the_lockfile_holds_another_major(self):
+        lock = (
+            "# yarn lockfile v1\n\n\n"
+            'leaf@^2.0.0:\n  version "2.0.0"\n\n'
+            'leaf@~1.0.0:\n  version "%s"\n\n'
+            'parent@^1.0.0:\n  version "1.0.0"\n  dependencies:\n    leaf "~1.0.0"\n'
+        )
+        self.moved("yarn-v1", before=lock % "1.0.0", after=lock % "1.2.0")
+        self.assertEqual(self.manifest_at("yarn", 1)["resolutions"], {"**/parent/leaf": "1.2.0"})
+
+    def test_berry_names_the_descriptors_that_hold_the_old_version(self):
+        self.moved("yarn-berry")
+        self.assertEqual(self.manifest_at("yarn", 1)["resolutions"], {"leaf@npm:^1.0.0": "1.2.0"})
 
 
 class HostedProxyTest(LockfileCase):
