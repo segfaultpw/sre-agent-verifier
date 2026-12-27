@@ -52,10 +52,11 @@ class FilterTest(unittest.TestCase):
     def test_the_filter_keeps_names_versions_and_nothing_else(self):
         self.assertEqual(self.report, json.loads(fixture("image_runner_report.json")))
         self.assertEqual(sorted(self.report), ["digest", "os", "package_total", "packages", "schema", "status", "truncated"])
-        self.assertEqual({k for p in self.report["packages"] for k in p}, {"purl", "source", "source_version"})
+        self.assertEqual({k for p in self.report["packages"] for k in p}, {"purl", "name", "source", "source_version"})
         self.assertEqual(
             self.report["packages"][0],
             {
+                "name": "bsdutils",
                 "purl": "pkg:deb/debian/bsdutils@2.41.5-0%2Bdeb13u1?arch=amd64&distro=debian-13.8&epoch=1",
                 "source": "util-linux",
                 "source_version": "2.41.5-0+deb13u1",
@@ -70,7 +71,35 @@ class FilterTest(unittest.TestCase):
 
     def test_a_module_stream_is_kept(self):
         report = reduce({"components": [library(1, properties=[{"name": "aquasecurity:trivy:Modularitylabel", "value": "nodejs:20"}])]})
-        self.assertEqual(report["packages"], [{"purl": "pkg:npm/p1@1.0.0", "module": "nodejs:20"}])
+        self.assertEqual(report["packages"], [{"purl": "pkg:npm/p1@1.0.0", "name": "p1", "module": "nodejs:20"}])
+
+    def test_names_pass_through_exactly_as_the_scanner_read_them(self):
+        # The shapes Trivy 0.77.0 writes: a purl lowercases Go and npm names, the PkgID and the name do not.
+        def component(purl, name, version, group=None, package_id=None):
+            found = {"type": "library", "name": name, "purl": purl, "version": version}
+            if group:
+                found["group"] = group
+            if package_id:
+                found["properties"] = [{"name": "aquasecurity:trivy:PkgID", "value": package_id}]
+            return found
+
+        module = "github.com/Azure/azure-sdk-for-go/sdk/azidentity"
+        report = reduce(
+            {
+                "components": [
+                    component("pkg:golang/%s@v1.5.0" % module.lower(), module, "v1.5.0", package_id=module + "@v1.5.0"),
+                    component("pkg:npm/jsonstream@1.3.5", "jsonstream", "1.3.5", package_id="JSONStream@1.3.5"),
+                    component("pkg:npm/%40babel-probe/core@1.0.0", "core", "1.0.0", group="@babel-probe", package_id="@Babel-Probe/Core@1.0.0"),
+                    component("pkg:pypi/django-rest@1.0.0", "Django_Rest", "1.0.0"),
+                    component("pkg:nuget/Newtonsoft.Json@12.0.1", "Newtonsoft.Json", "12.0.1"),
+                    component("pkg:maven/com.google.code.gson/gson@2.15.0", "gson", "2.15.0", group="com.google.code.gson"),
+                ]
+            }
+        )
+        self.assertEqual(
+            [package["name"] for package in report["packages"]],
+            [module, "JSONStream", "@Babel-Probe/Core", "Django_Rest", "Newtonsoft.Json", "com.google.code.gson:gson"],
+        )
 
     def test_twenty_thousand_and_one_packages_are_cut_and_said_so(self):
         report = reduce({"components": [library(n) for n in range(20001)]})

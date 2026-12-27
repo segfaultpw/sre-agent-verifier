@@ -1104,10 +1104,12 @@ or a 5xx, as every result is):
  "digest": "sha256:...", "os": {"family": "debian", "version": "13.8"},
  "package_total": 2, "truncated": false,
  "packages": [{"purl": "pkg:deb/debian/bsdutils@2.41.5-0%2Bdeb13u1?arch=amd64&distro=debian-13.8&epoch=1",
-               "source": "util-linux", "source_version": "2.41.5-0+deb13u1"},
-              {"purl": "pkg:maven/com.google.code.gson/gson@2.15.0"}]}
+               "name": "bsdutils", "source": "util-linux", "source_version": "2.41.5-0+deb13u1"},
+              {"purl": "pkg:maven/com.google.code.gson/gson@2.15.0", "name": "com.google.code.gson:gson"}]}
 ```
 
+`name` is the package's name exactly as the scanner read it, capitals kept: a purl writes Go and npm names
+in lower case, so whoever compares names uses `name` and never rewrites it. A forwarder sends it too.
 `source`, `source_version` (`[epoch:]version[-release]`) and `module` appear when the distribution names
 them. `os` is `null` for an image with no known distribution, `digest` is `null` when the registry named
 none, and an image with nothing recognisable is `ok` with no packages. Past `max_packages` the list is cut,

@@ -13,9 +13,23 @@ def source_version:
       + (prop("SrcRelease") | if . != null and . != "" then "-" + . else "" end)
     end;
 
+# The package's name exactly as the scanner read it, never lowercased: a purl lowercases Go and npm
+# names, and advisories are matched by the registered spelling. Trivy's PkgID keeps it (npm), else
+# the component's group and name do (Go, and the group:artifact of a JAR).
+def reported_name:
+  .version as $version
+  | prop("PkgID") as $id
+  | if ($id != null) and ($version != null) and ($id | endswith("@" + $version))
+    then $id | rtrimstr("@" + $version)
+    elif (.name | type) != "string" then null
+    elif (.group // "") != ""
+    then .group + (if (.purl | startswith("pkg:maven/")) then ":" else "/" end) + .name
+    else .name
+    end;
+
 def package:
   {purl: .purl}
-  + ({source: prop("SrcName"), source_version: source_version, module: prop("Modularitylabel")}
+  + ({name: reported_name, source: prop("SrcName"), source_version: source_version, module: prop("Modularitylabel")}
      | with_entries(select(.value != null)));
 
 ($ARGS.named.max // 20000) as $max
