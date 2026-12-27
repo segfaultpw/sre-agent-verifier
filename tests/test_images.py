@@ -314,9 +314,23 @@ class LockToolsTest(unittest.TestCase):
 
 
 class ScannerExceptionTest(unittest.TestCase):
-    def test_are_the_only_two_openvex_documents_under_verifier_the_node_images_and_the_python_images(self):
+    def test_are_the_only_three_openvex_documents_under_verifier(self):
         documents = sorted(VERIFIER.glob("**/*.openvex.json"))
-        self.assertEqual(documents, [NODE_VEX, VEX])
+        self.assertEqual(documents, [NODE_VEX, VEX, IMAGES / "scanner" / "trivy-modules.openvex.json"])
+
+    def test_the_contract_documents_the_scanner_images_exception_and_its_end(self):
+        contract = " ".join(read(CONTRACT).split())
+        for text in [
+            "### The third scanner exception: the Go modules of Trivy (5 CVEs, until 2027-01-26)",
+            "pkg:golang/stdlib@v1.27.4",
+            "pkg:golang/golang.org/x/net@v0.62.0",
+            "trivy-modules.openvex.json",
+            "CVE-2026-97044",
+            "CVE-2026-97053",
+            "refuses the document from **2027-01-27** on",
+            "removed as soon as a Trivy release",
+        ]:
+            self.assertIn(text, contract)
 
     def test_holds_one_statement_for_one_cve_on_one_package_and_nothing_broader(self):
         vex = json.loads(VEX.read_text())

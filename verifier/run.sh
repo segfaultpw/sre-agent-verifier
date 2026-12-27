@@ -3026,8 +3026,11 @@ lockfile_clean() {
 # lockfile_body STATUS EXCERPT RUNNER_ERROR: the result JSON of the files collected so far, and its
 # compressed form, in $OUT.
 lockfile_body() {
-  jq -nc --slurpfile files "$OUT/lockfile-files.json" --arg status "$1" --arg excerpt "$2" \
-    --arg runner_error "$3" --argjson version "$RUNNER_VERSION" \
+  # What the tool said reaches jq in files: it can name a URL, and command lines are readable by every user.
+  printf '%s' "$2" >"$OUT/lockfile-excerpt"
+  printf '%s' "$3" >"$OUT/lockfile-error"
+  jq -nc --slurpfile files "$OUT/lockfile-files.json" --arg status "$1" --rawfile excerpt "$OUT/lockfile-excerpt" \
+    --rawfile runner_error "$OUT/lockfile-error" --argjson version "$RUNNER_VERSION" \
     '{schema: 1, status: $status, files: $files[0], excerpt: $excerpt, runner: $version}
      + (if $runner_error == "" then {} else {runner_error: $runner_error} end)' >"$OUT/lockfile-result.json"
   gzip -c -n "$OUT/lockfile-result.json" >"$OUT/lockfile-result.json.gz"

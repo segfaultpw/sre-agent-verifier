@@ -1399,7 +1399,7 @@ organization or account name.
 
 The Trivy gate blocks every fixable HIGH or CRITICAL finding. One finding in the `python`
 image cannot be fixed by raising a library, and is recorded as a scoped exception instead. (The
-`node` image has the only other one, the next section; no other image has any.)
+`node` and `scanner` images have the only others, the next two sections; no other image has any.)
 
 | | |
 | --- | --- |
@@ -1442,6 +1442,24 @@ The exception is removed when an npm release bundles node-tar 8 (or a 7.x that f
 document and the `node` case of `check-vex.sh`, and raise the `--min tar@` floor of the node
 Dockerfile. If the exception is still needed after its date, renew it by changing the date in
 `check-vex.sh` and in the document's text together, and say why in the commit.
+
+### The third scanner exception: the Go modules of Trivy (5 CVEs, until 2027-01-26)
+
+The `scanner` image holds the Trivy 0.77.0 release binary, built with Go 1.27.4 and
+`golang.org/x/net` 0.62.0. On 2026-12-27 it was the newest Trivy release, so there was no release
+to move to.
+
+| | |
+| --- | --- |
+| What the scan reports | at `opt/trivy/bin/trivy`: `pkg:golang/stdlib@v1.27.4` with CVE-2026-97044, CVE-2026-97048, CVE-2026-97049, CVE-2026-97050 and CVE-2026-97053 (fixed in Go 1.27.5), and `pkg:golang/golang.org/x/net@v0.62.0` with CVE-2026-97044 (fixed in 0.64.0); all HIGH |
+| What it is not | not a claim that the code is absent: it is compiled into the binary, which is why the justification is `inline_mitigations_already_exist` |
+| What bounds it | Trivy does read untrusted input (the registry's answers and the image's contents), so the exception is short. It runs as the unprivileged user, for one image in a task that is discarded after the run; nothing of the image is run; in the hosted sandbox its proxy credential opens the image's registry and nothing else |
+| The exception | `verifier/images/scanner/trivy-modules.openvex.json`: OpenVEX, one statement for each of the 5 CVEs, on those two versions only |
+| What pins its scope | `verifier/check-vex.sh` refuses a document that is not exactly this, and refuses the document from **2027-01-27** on (30 days after 2026-12-27). `tests/test_check_vex.py` holds it |
+
+The exception is removed as soon as a Trivy release built with fixed modules exists: move the pin
+(the version and checksums in `verifier/trivy/trivy.lock`), delete the document and the `scanner`
+case of `check-vex.sh`.
 
 ### Bumping the lockfile tools
 

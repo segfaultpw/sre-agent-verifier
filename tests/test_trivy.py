@@ -167,7 +167,7 @@ class PinnedTrivyTest(unittest.TestCase):
         for needle in ("-C /out/bin trivy", "empty-java-db.sh /out/java-db", "COPY --from=fetch /out /opt/trivy",
                        "COPY trivy/packages.jq /opt/trivy/packages.jq", "chmod -R u=rwX,go=rX /opt/trivy"):
             self.assertIn(needle, text)
-        self.assertEqual(sorted(p.name for p in (IMAGES / "scanner").iterdir()), ["Dockerfile", "step.env"])
+        self.assertEqual(sorted(p.name for p in (IMAGES / "scanner").iterdir()), ["Dockerfile", "step.env", "trivy-modules.openvex.json"])
 
 
 if __name__ == "__main__":

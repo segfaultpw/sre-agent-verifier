@@ -610,6 +610,15 @@ class OutcomeTest(LockfileCase):
         platform, report = self.run_mode("fail")
         self.assertTrue(report["excerpt"].startswith("the command failed (exit 1): "), report["excerpt"][:300])
 
+    def test_what_the_tool_said_is_on_no_command_line(self):
+        # Command lines are readable by every user of the container, and a tool's output can name a URL.
+        env, log = self.record_argv("jq")
+        platform, report = self.run_mode("fail", extra=env)
+        self.assertIn("E404: boom", report["excerpt"])
+        argv = log.read_text()
+        self.assertIn("lockfile-files.json", argv)
+        self.assertNotIn("E404: boom", argv)
+
     def test_a_tool_the_image_does_not_have_is_said_so(self):
         platform, report = self.run_mode("missing")
         self.assertFailed(report, "not installed in this image")

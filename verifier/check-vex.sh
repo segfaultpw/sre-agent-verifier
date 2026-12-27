@@ -29,6 +29,9 @@ images=${2:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/images}
 # The exceptions: runtime, CVEs, purl Trivy reports for the package, justification, end date.
 # A statement is only ever added here together with its reasoning in verifier/contract.md.
 allowed_until=
+# A CVE of the list that is reported on a second package too, and that package.
+allowed_shared_cve=
+allowed_shared_purl=
 case "$runtime" in
   python)
     allowed_cves="CVE-2025-47273"
@@ -41,6 +44,16 @@ case "$runtime" in
     allowed_purl=pkg:npm/tar@7.5.24
     allowed_justification=inline_mitigations_already_exist
     allowed_until=2027-01-18
+    ;;
+  scanner)
+    # Go modules compiled into the Trivy 0.77.0 binary: no Trivy release is built with fixed ones yet.
+    # One of the CVEs is reported on both modules.
+    allowed_cves="CVE-2026-97044 CVE-2026-97048 CVE-2026-97049 CVE-2026-97050 CVE-2026-97053"
+    allowed_purl=pkg:golang/stdlib@v1.27.4
+    allowed_shared_cve=CVE-2026-97044
+    allowed_shared_purl=pkg:golang/golang.org/x/net@v0.62.0
+    allowed_justification=inline_mitigations_already_exist
+    allowed_until=2027-01-26
     ;;
   *)
     allowed_cves=
@@ -69,7 +82,8 @@ for document in "$images/$runtime"/*.openvex.json; do
 
   read -r -a cve_list <<<"$allowed_cves"
   cves_json=$(jq -nc '$ARGS.positional' --args "${cve_list[@]}")
-  if ! jq -e --argjson cves "$cves_json" --arg purl "$allowed_purl" --arg justification "$allowed_justification" '
+  if ! jq -e --argjson cves "$cves_json" --arg purl "$allowed_purl" --arg justification "$allowed_justification" \
+    --arg shared_cve "$allowed_shared_cve" --arg shared_purl "$allowed_shared_purl" '
     ((keys | sort) == ["@context", "@id", "author", "statements", "timestamp", "version"])
     and .["@context"] == "https://openvex.dev/ns/v0.2.0"
     and (.statements | length == ($cves | length))
@@ -77,7 +91,7 @@ for document in "$images/$runtime"/*.openvex.json; do
     and all(.statements[];
       ((keys | sort) == ["impact_statement", "justification", "products", "status", "vulnerability"])
       and (.vulnerability | keys) == ["name"]
-      and .products == [{"@id": $purl}]
+      and .products == (if .vulnerability.name == $shared_cve then [{"@id": $purl}, {"@id": $shared_purl}] else [{"@id": $purl}] end)
       and .status == "not_affected"
       and .justification == $justification
       and (.impact_statement | type == "string" and length > 0))

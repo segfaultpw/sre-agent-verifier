@@ -22,7 +22,19 @@ NODE_CVES = [
 ]
 NODE_PURL = "pkg:npm/tar@7.5.24"
 NODE_UNTIL = "2027-01-18"
-RUNTIMES_WITH_AN_EXCEPTION = ("python", "node")
+SCANNER_VEX = IMAGES / "scanner" / "trivy-modules.openvex.json"
+# The scanner image's: the Go modules compiled into Trivy, until 2027-01-26.
+STDLIB_PURL = "pkg:golang/stdlib@v1.27.4"
+NET_PURL = "pkg:golang/golang.org/x/net@v0.62.0"
+SCANNER_PRODUCTS = {
+    "CVE-2026-97044": [STDLIB_PURL, NET_PURL],
+    "CVE-2026-97048": [STDLIB_PURL],
+    "CVE-2026-97049": [STDLIB_PURL],
+    "CVE-2026-97050": [STDLIB_PURL],
+    "CVE-2026-97053": [STDLIB_PURL],
+}
+SCANNER_UNTIL = "2027-01-26"
+RUNTIMES_WITH_AN_EXCEPTION = ("python", "node", "scanner")
 
 
 def real_vex():
@@ -57,6 +69,7 @@ class CheckVexTest(VexHelpers):
     def test_accepts_the_committed_documents_and_every_runtime_that_has_none(self):
         self.assertEqual(self.check("python")[1], 0)
         self.assertEqual(self.check("node", today="2026-12-19")[1], 0)
+        self.assertEqual(self.check("scanner", today="2026-12-27")[1], 0)
         for runtime in RUNTIMES:
             with self.subTest(runtime=runtime):
                 if runtime not in RUNTIMES_WITH_AN_EXCEPTION:
@@ -231,6 +244,52 @@ class NodeTarExceptionTest(VexHelpers):
         output, status = run(["bash", CHECK_VEX])
         self.assertEqual(status, 2)
         self.assertIn("usage:", output)
+
+
+@requires_tools("bash", "jq")
+class TrivyModulesExceptionTest(VexHelpers):
+    """The scanner image's exception: exactly these CVE ids on the two Go modules of Trivy, until a date."""
+
+    def doc(self):
+        return json.loads(SCANNER_VEX.read_text())
+
+    def scanner_check(self, doc, name="images", today="2026-12-27"):
+        return self.check("scanner", self.images_with("scanner", doc, name=name), today=today)
+
+    def test_the_committed_document_covers_each_id_on_its_modules_and_says_when_it_ends(self):
+        statements = self.doc()["statements"]
+        found = {st["vulnerability"]["name"]: [p["@id"] for p in st["products"]] for st in statements}
+        self.assertEqual(found, SCANNER_PRODUCTS)
+        self.assertEqual(len(statements), len(SCANNER_PRODUCTS))
+        for st in statements:
+            for needle in (SCANNER_UNTIL, "30 days after 2026-12-27", "unprivileged sandbox user", "fixed Trivy release"):
+                self.assertIn(needle, st["impact_statement"])
+
+    def test_accepts_the_last_day_and_refuses_the_next(self):
+        self.assertEqual(self.scanner_check(self.doc(), today=SCANNER_UNTIL)[1], 0)
+        output, status = self.scanner_check(self.doc(), today="2027-01-27")
+        self.assertEqual(status, 1)
+        self.assertIn("ended on %s" % SCANNER_UNTIL, output)
+
+    def test_refuses_every_way_of_widening_the_exception(self):
+        def changed(fn):
+            doc = self.doc()
+            fn(doc["statements"])
+            return doc
+
+        widened = {
+            "one id more": changed(lambda s: s.append(dict(s[1], vulnerability={"name": "CVE-2026-1"}))),
+            "one id fewer": changed(lambda s: s.pop()),
+            "the second module on another id": changed(lambda s: s[1]["products"].append({"@id": NET_PURL})),
+            "a third module": changed(lambda s: s[0]["products"].append({"@id": "pkg:golang/x@v1"})),
+            "another version": changed(lambda s: s[1].__setitem__("products", [{"@id": "pkg:golang/stdlib@v1.27.5"}])),
+            "no version": changed(lambda s: s[1].__setitem__("products", [{"@id": "pkg:golang/stdlib"}])),
+        }
+        for label, doc in widened.items():
+            with self.subTest(label=label):
+                output, status = self.scanner_check(doc, name=label.replace(" ", "-"))
+                self.assertEqual(status, 1, "%s was accepted" % label)
+                self.assertIn("not the one exception the scanner image is allowed", output)
 
 
 if __name__ == "__main__":

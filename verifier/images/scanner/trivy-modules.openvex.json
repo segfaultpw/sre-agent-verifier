@@ -1,0 +1,77 @@
+{
+  "@context": "https://openvex.dev/ns/v0.2.0",
+  "@id": "https://github.com/segfaultpw/sre-agent-verifier/blob/main/verifier/images/scanner/trivy-modules.openvex.json",
+  "author": "sre-agent verifier images",
+  "timestamp": "2026-12-27T00:00:00Z",
+  "version": 1,
+  "statements": [
+    {
+      "vulnerability": {
+        "name": "CVE-2026-97044"
+      },
+      "products": [
+        {
+          "@id": "pkg:golang/stdlib@v1.27.4"
+        },
+        {
+          "@id": "pkg:golang/golang.org/x/net@v0.62.0"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "Modules compiled into the Trivy 0.77.0 binary, the newest Trivy release on 2026-12-27; the code is present. What bounds it: Trivy runs as the unprivileged sandbox user, for one image in a task that is discarded after the run, clones and runs nothing, and in the hosted sandbox its proxy credential opens only the image's registry. This exception ends 2027-01-26, 30 days after 2026-12-27, and is removed as soon as a fixed Trivy release exists."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-97048"
+      },
+      "products": [
+        {
+          "@id": "pkg:golang/stdlib@v1.27.4"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "Modules compiled into the Trivy 0.77.0 binary, the newest Trivy release on 2026-12-27; the code is present. What bounds it: Trivy runs as the unprivileged sandbox user, for one image in a task that is discarded after the run, clones and runs nothing, and in the hosted sandbox its proxy credential opens only the image's registry. This exception ends 2027-01-26, 30 days after 2026-12-27, and is removed as soon as a fixed Trivy release exists."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-97049"
+      },
+      "products": [
+        {
+          "@id": "pkg:golang/stdlib@v1.27.4"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "Modules compiled into the Trivy 0.77.0 binary, the newest Trivy release on 2026-12-27; the code is present. What bounds it: Trivy runs as the unprivileged sandbox user, for one image in a task that is discarded after the run, clones and runs nothing, and in the hosted sandbox its proxy credential opens only the image's registry. This exception ends 2027-01-26, 30 days after 2026-12-27, and is removed as soon as a fixed Trivy release exists."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-97050"
+      },
+      "products": [
+        {
+          "@id": "pkg:golang/stdlib@v1.27.4"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "Modules compiled into the Trivy 0.77.0 binary, the newest Trivy release on 2026-12-27; the code is present. What bounds it: Trivy runs as the unprivileged sandbox user, for one image in a task that is discarded after the run, clones and runs nothing, and in the hosted sandbox its proxy credential opens only the image's registry. This exception ends 2027-01-26, 30 days after 2026-12-27, and is removed as soon as a fixed Trivy release exists."
+    },
+    {
+      "vulnerability": {
+        "name": "CVE-2026-97053"
+      },
+      "products": [
+        {
+          "@id": "pkg:golang/stdlib@v1.27.4"
+        }
+      ],
+      "status": "not_affected",
+      "justification": "inline_mitigations_already_exist",
+      "impact_statement": "Modules compiled into the Trivy 0.77.0 binary, the newest Trivy release on 2026-12-27; the code is present. What bounds it: Trivy runs as the unprivileged sandbox user, for one image in a task that is discarded after the run, clones and runs nothing, and in the hosted sandbox its proxy credential opens only the image's registry. This exception ends 2027-01-26, 30 days after 2026-12-27, and is removed as soon as a fixed Trivy release exists."
+    }
+  ]
+}
