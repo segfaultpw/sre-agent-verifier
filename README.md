@@ -106,11 +106,12 @@ The `scanner` image lists the packages of a container image. It holds [Trivy](ht
 package lister only (no vulnerability database; SRE Agent matches the list against advisories on its side).
 Trivy is pinned by the checksums in `verifier/trivy/trivy.lock`. A line that says `UNPINNED` or does not match
 the downloaded archive fails the build, so no unchecked binary is ever published. To pin it, or to move to
-another release (then change the version in the Dockerfile, the lock and `IMAGE_SCANNER` in `run.sh`):
+another release (then change the version in the Dockerfile, the lock and `IMAGE_SCANNER` in `run.sh`), put the
+two lines this prints in place of the lock's two, keeping its comment, which names the URL they came from:
 
 ```bash
 curl -fsSL https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_checksums.txt \
-  | grep -E '  trivy_0\.77\.0_Linux-(64bit|ARM64)\.tar\.gz$' | sort > verifier/trivy/trivy.lock
+  | grep -E '  trivy_0\.77\.0_Linux-(64bit|ARM64)\.tar\.gz$' | LC_ALL=C sort -k2
 ```
 
 To build the image for both architectures and smoke-test it (needs Docker and the network):

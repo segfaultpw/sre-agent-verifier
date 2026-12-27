@@ -20,7 +20,7 @@ RUN set -eu; \
     curl -fsSL -o "$archive" "https://github.com/aquasecurity/trivy/releases/download/v0.77.0/$archive"; \
     grep "  $archive\$" trivy.lock | sha256sum -c -; \
     mkdir -p /out/bin; \
-    tar -xzf "$archive" -C /out/bin trivy; \
+    tar -xzf "$archive" --no-same-owner -C /out/bin trivy; \
     bash empty-java-db.sh /out/java-db
 
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979

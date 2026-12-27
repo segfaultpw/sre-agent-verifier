@@ -23,7 +23,7 @@ def fixture(name):
 
 
 def lock_lines():
-    return [line.split("  ", 1) for line in read(LOCK).split("\n") if line]
+    return [line.split("  ", 1) for line in read(LOCK).split("\n") if line and not line.startswith("#")]
 
 
 def reduce(document, *args):
@@ -114,15 +114,20 @@ class PinnedTrivyTest(unittest.TestCase):
         for needle in ("trivy/trivy.lock", "sha256sum -c", "TARGETARCH", "Linux-64bit", "Linux-ARM64", "releases/download/v%s/" % TRIVY_VERSION):
             self.assertIn(needle, text)
 
-    @unittest.skipIf(
-        any(digest == "UNPINNED" for digest, _ in lock_lines()),
-        "verifier/trivy/trivy.lock is not pinned yet: the scanner image cannot be built (README, 'The scanner image')",
-    )
     def test_both_architectures_are_pinned(self):
         digests = [digest for digest, _ in lock_lines()]
         for digest in digests:
             self.assertRegex(digest, r"\A[0-9a-f]{64}\Z")
         self.assertEqual(len(set(digests)), 2)
+
+    def test_the_lock_says_where_its_checksums_came_from(self):
+        comments = [line for line in read(LOCK).split("\n") if line.startswith("#")]
+        url = "https://github.com/aquasecurity/trivy/releases/download/v%s/trivy_%s_checksums.txt" % (TRIVY_VERSION, TRIVY_VERSION)
+        self.assertTrue(any(url in line for line in comments), comments)
+
+    def test_the_unpacked_scanner_is_owned_by_root_whatever_the_archive_says(self):
+        # The release archive names another uid as its owner, and COPY --from keeps it.
+        self.assertIn('tar -xzf "$archive" --no-same-owner -C /out/bin trivy', dockerfile("scanner"))
 
     def test_the_scanner_image_carries_no_semgrep_and_no_compiler(self):
         text = "\n".join(l for l in dockerfile("scanner").split("\n") if not l.startswith("#"))

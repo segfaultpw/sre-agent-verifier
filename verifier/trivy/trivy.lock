@@ -1,2 +1,4 @@
-UNPINNED  trivy_0.77.0_Linux-64bit.tar.gz
-UNPINNED  trivy_0.77.0_Linux-ARM64.tar.gz
+# Trivy 0.77.0, the sha256 sums of the linux amd64 and arm64 archives, from the release's own checksums file:
+# https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_checksums.txt
+c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  trivy_0.77.0_Linux-64bit.tar.gz
+fd74c0251b136a68532f1cdbe38c3a52c2da1b4f11b0b81f643babfbc36ca595  trivy_0.77.0_Linux-ARM64.tar.gz
