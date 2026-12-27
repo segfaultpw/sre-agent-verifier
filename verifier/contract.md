@@ -789,9 +789,9 @@ is never a reason to move anything) and then, stopping at the first command that
    `yarn up --mode=update-lockfile -- <name>@<operator><version>` (Berry, keeping the range's `^`, `~` or
    exact form). One the manifest names on another major is the project's own and is not moved.
 2. What still holds an old copy is pinned for one install and then released: an override keyed
-   `<name>@^<major>`, or `<name>@>=<major>.0.0 <<version>` when the lockfile already holds a copy above the
-   version on the same line, so that a dependent asking for more is not taken back down (an npm project's own
-   dependency keeps `^<major>`, because npm requires its override to match) (npm `overrides`; pnpm 10 and earlier `pnpm.overrides`; pnpm 11 and later
+   `<name>@^<major>` (npm always: npm 10 ignores a selector with a range), or for pnpm
+   `<name>@>=<major>.0.0 <<version>` when the lockfile already holds a copy above the version on the same line,
+   so that a dependent asking for more is not taken back down (npm `overrides`; pnpm 10 and earlier `pnpm.overrides`; pnpm 11 and later
    `pnpm-workspace.yaml`, which the file is restored to or removed from afterwards, after reading the
    workspace's own overrides with `pnpm config get overrides --json`), a Yarn Berry `resolutions` entry for
    each descriptor that holds an old copy, or a Yarn 1 `resolutions` entry `**/<name>` (`**/<parent>/<name>`

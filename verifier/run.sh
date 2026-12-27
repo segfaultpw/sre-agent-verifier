@@ -2924,18 +2924,23 @@ lockfile_node_pins() {
     name=${LF_NAMES[$i]} version=${LF_VERSIONS[$i]} major=${LF_VERSIONS[$i]%%.*} value=${LF_VERSIONS[$i]}
     stale=$(lockfile_node_versions stale "$i" "$OUT/lock-set" | tr '\n' ' ')
     others=$(lockfile_node_versions others "$i" "$OUT/lock-set")
-    # Where a copy above the version is already there, an override over the whole major would take a
-    # dependent that asks for more than the version back down to it, so it covers older ranges only.
     higher=$(lockfile_node_versions higher "$i" "$OUT/lock-set")
-    selector="^$major"
-    if [ -n "$higher" ]; then selector=">=$major.0.0 <$version"; fi
     case "$LF_FLAVOUR" in
       npm)
         # npm refuses an override of a dependency of the project unless it says "the same as mine".
-        if lockfile_node_direct "$i"; then value="\$$name" selector="^$major"; fi
-        printf '%s\t%s\t%s\t%s\t%s\n' "$name@$selector" "$value" "$name" "$major" "$version" >>"$OUT/pins.tsv"
+        # The key is the major whatever else is there: npm 10 ignores a selector with a range, and a
+        # lockfile npm 11 writes under one fails `npm ci` on npm 10. A copy the lockfile holds above
+        # the version stays where it is under this key.
+        if lockfile_node_direct "$i"; then value="\$$name"; fi
+        printf '%s\t%s\t%s\t%s\t%s\n' "$name@^$major" "$value" "$name" "$major" "$version" >>"$OUT/pins.tsv"
         ;;
-      pnpm) printf '%s\t%s\t%s\t%s\n' "$name@$selector" "$value" "$name" "$major" >>"$OUT/pins.tsv" ;;
+      pnpm)
+        # pnpm would take a dependent that asks for more than the version back down to it under a
+        # major's key, so where a copy above it is there the override covers older ranges only.
+        selector="^$major"
+        if [ -n "$higher" ]; then selector=">=$major.0.0 <$version"; fi
+        printf '%s\t%s\t%s\t%s\n' "$name@$selector" "$value" "$name" "$major" >>"$OUT/pins.tsv"
+        ;;
       berry)
         awk -F '\t' -v name="$name" -v stale=" $stale" -v value="$value" -v major="$major" '
           $1 == "D" && index($2, name "@npm:") == 1 && index(stale, " " $3 " ") { print $2 "\t" value "\t" name "\t" major }' \
@@ -3150,6 +3155,16 @@ lockfile_node_moves() {
   LF_NOTE="package.json now overrides $(jq -r '[.[] | "\(.name) to \(.version)"] | join(", ")' <<<"$LF_OVERRIDES"), because a dependency asks for a range that does not allow it; check that it still works."
 }
 
+# lockfile_node_edges_ready: who used what before and after. Reading it costs a pass over each whole
+# lockfile, so it is done once, and only for a check that needs it.
+LF_EDGES_READY=""
+lockfile_node_edges_ready() {
+  [ -z "$LF_EDGES_READY" ] || return 0
+  LF_EDGES_READY=yes
+  lockfile_node_edges "$OUT/lock-first" "$OUT/edges-before"
+  lockfile_node_edges "$OUT/lock-after" "$OUT/edges-after"
+}
+
 # lockfile_node_moved_dependent INDEX GONE: whether a dependent that used the copy at GONE is still
 # there and now uses another major, in MOVED_WHO and MOVED_TO. A copy that left with the package that
 # used it (one of the updates replaced that package) moved nothing. Answers 0 when one moved, or when
@@ -3158,6 +3173,7 @@ MOVED_WHO="" MOVED_TO=""
 lockfile_node_moved_dependent() {
   local found
   MOVED_WHO="" MOVED_TO=""
+  lockfile_node_edges_ready
   found=$(awk -F '\t' -v name="${LF_NAMES[$1]}" -v gone="$2" '
     function major(v,   p) { split(v, p, "."); return p[1] + 0 }
     FNR == NR { if ($2 == name && $3 == gone) { used[$1] = $5 } next }
@@ -3182,13 +3198,13 @@ LF_RESOLVED='[]'
 lockfile_node_check() {
   local i left gone now holders listed sentence
   lockfile_node_index "$OUT/lock-set"
-  lockfile_node_edges "$OUT/lock-first" "$OUT/edges-before"
-  lockfile_node_edges "$OUT/lock-after" "$OUT/edges-after"
+  LF_EDGES_READY=""
   : >"$OUT/resolved.tsv"
   for i in "${!LF_NAMES[@]}"; do
     if [ "$SECONDS" -ge "$DEADLINE" ]; then lockfile_failed "$LOCKFILE_CLOCK_SENTENCE"; fi
     left=$(lockfile_node_versions stale "$i" "$OUT/lock-set" | tr '\n' ' ')
     if [ -n "$left" ]; then
+      lockfile_node_edges_ready
       holders=$(lockfile_node_holders "$i" "$left" "$OUT/edges-after")
       lockfile_failed "${LF_NAMES[$i]} is still at ${left%% *} after the command, below ${LF_VERSIONS[$i]}${holders:+ ($holders)}: something in the project holds it there, such as an override, a resolution or pnpm-workspace.yaml"
     fi
