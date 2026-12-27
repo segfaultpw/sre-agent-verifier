@@ -28,6 +28,11 @@ A runner of version 6 adds five lockfile kinds to the lockfile run: uv, Poetry, 
 (see "The kinds of version 6"). Everything a version 5 runner was given still works with version 6 and starts
 the same commands.
 
+A runner of version 7 can also serve an **image scan**: one container start, no repository, one container
+image pulled from its registry and the list of its packages reported once (see "Image mode (runner version
+7)" below). Every earlier mode is unchanged by that: a version 7 runner given a run, session, scan or
+lockfile bootstrap does what a version 6 runner did.
+
 The platform starts the task, mints the token and URLs, serves the two URLs and judges
 what a result may contain. This file is the other half: what the runner reads, what it
 does and what it sends back.
@@ -55,13 +60,14 @@ of the result URL below.
 
 ## The bootstrap response
 
-The runner fetches the bootstrap with the query parameter `runner=6` (its version) added to
+The runner fetches the bootstrap with the query parameter `runner=7` (its version) added to
 the URL, every time. A version 2 platform ignores the parameter. A platform that can serve
 sessions gives a session only to a request that carries `runner=3` or more, one that can
 serve scans gives a scan only to a request that carries `runner=4` or more, and one that can serve
 lockfile runs gives a lockfile run only to a request that carries `runner=5` or more, so a runner
 that does not know what a session, a scan or a lockfile run is is never given one. A lockfile run of one of
-the five kinds of version 6 is given only to a request that carries `runner=6` or more.
+the five kinds of version 6 is given only to a request that carries `runner=6` or more, and an image scan
+only to a request that carries `runner=7` or more.
 
 ```json
 {
@@ -262,15 +268,15 @@ outside its home, `/tmp`, `/var/tmp`, `/dev/shm` and `/dev/mqueue`. Go's `GOPATH
   "steps": [
     {"name": "tests", "status": "pass", "duration_ms": 1234, "excerpt": "...", "exit_code": 0, "index": 1}
   ],
-  "runner": {"runtime": "elixir", "version": 6},
+  "runner": {"runtime": "elixir", "version": 7},
   "runner_error": "only when the run could not start"
 }
 ```
 
 `runner.version` is the runner's own version, whatever the mode: a run, a session job, a ready report, a
-scan and a lockfile result all carry the version of the runner that wrote them (6 in this release; it was
-3 when sessions were introduced, 4 when scans were and 5 when lockfile runs were). A lockfile result carries it as the bare number
-(`"runner": 6`), the shape the platform's reader takes, not as this object.
+scan, a lockfile result and an image result all carry the version of the runner that wrote them (7 in this release; it was
+3 when sessions were introduced, 4 when scans were and 5 when lockfile runs were). A lockfile or image result carries it as the bare number
+(`"runner": 7`), the shape the platform's reader takes, not as this object.
 
 Status is one of `pass`, `fail`, `error`, `timeout`, `limit`, `skipped`. A step of the
 profile carries its `index` in the run's command list, and **never the command's text**:
@@ -705,7 +711,7 @@ not match refuses the whole bootstrap (nothing is cleaned, nothing is skipped).
 
 What the runner does, in this order:
 
-1. The same start as a run (root, the unprivileged `sandbox` user, `runner=6` on the bootstrap request), and
+1. The same start as a run (root, the unprivileged `sandbox` user, `runner=7` on the bootstrap request), and
    the checks above on the bootstrap, on the paths and on every name and version. A refusal is a result
    with status `failed` and a `runner_error` that says what was refused, and the runner exits `0`.
 2. Clones `base_sha` as a run does, hands the tree to the unprivileged user, and `PUT`s `{}` to
@@ -1033,6 +1039,103 @@ exactly one of the two paths the bootstrap named, each at most once.
   run ends on any 413, 415 or 422); 426 a runner older than 5 (6 for the five kinds of version 6). 409, 413, 415 and 422 are final for the runner.
 * The result holds no token and no URL. `runner` is the runner's own version.
 
+## Image mode (runner version 7)
+
+An image scan lists the packages of one container image. It clones nothing and runs nothing of the image:
+the runner starts Trivy, which pulls the image from its registry (no Docker, no daemon), and reports the
+package names and versions, the distribution and the digest. It is served by the `scanner` image on the
+hosted verifier. The platform matches the list against advisories; Trivy is given no vulnerability database.
+
+The bootstrap, from `GET .../webhooks/verifier/images/<id>/<signature>/bootstrap?runner=7`:
+
+```json
+{
+  "mode": "image",
+  "result_url": "a one-time PUT that takes the result, gzip-compressed",
+  "wall_clock_seconds": 600,
+  "image": {
+    "ref": "index.docker.io/library/python@sha256:<64 hexadecimal characters>",
+    "platforms": ["linux/amd64", "linux/arm64"],
+    "max_image_size": "10GB",
+    "max_packages": 20000
+  },
+  "registry_auth": {"username": "AWS", "password": "<secret>"},
+  "proxy": {"user": "image:<id>", "runner": "<secret>", "pull": "<secret>"}
+}
+```
+
+Every field is checked before anything runs, and a bootstrap that fails is reported with the reason
+`bootstrap`:
+
+* `image.ref` matches `^[a-z0-9][A-Za-z0-9._:/@-]{0,511}$`, holds no `://`, and an `@` only as one
+  `@sha256:<64 lower-case hexadecimal>` at its end. It is passed to Trivy after `--`.
+* `image.platforms` is one or two of `linux/<arch>`; `image.max_image_size` is a number of `MB` or `GB`;
+  `image.max_packages` is 1 to 20,000.
+* `registry_auth` is `null` for an anonymous pull, or a user name and password with no control character.
+* `wall_clock_seconds` is optional (600 by default, moved to the nearer end of 31 to 3600); the runner keeps
+  30 seconds of it for the upload, and Trivy's own `--timeout` is the rest.
+* `proxy` (hosted only): the proxy user before the bootstrap is `image:<id>` with the URL's signature.
+  `runner` reaches the platform and is the runner's alone; `pull` is what Trivy is given, and the platform's
+  proxy opens it to the image's registry and nothing else. A hosted bootstrap without both runs nothing.
+
+Trivy runs as the unprivileged user, with its cache, home and temporary directory of that user's own, and
+the empty Java index copied into the cache:
+
+```
+trivy image --image-src remote --format cyclonedx --offline-scan --skip-java-db-update --disable-telemetry \
+  --skip-version-check --timeout <s>s --max-image-size <size> --platform <platform> --cache-dir <dir> \
+  --output <file> -- <ref>
+```
+
+The platforms are tried in order, and the next one only when the registry says the image has no such
+platform. An image with a single manifest is listed whatever platform is asked, which is what Trivy does.
+
+**The registry password** reaches Trivy through its environment (`TRIVY_USERNAME`, `TRIVY_PASSWORD`),
+handed to the process through a pipe as the proxy credential is. It is on no command line and in no file of
+the runner's (the bootstrap response that carried it is removed before anything runs). Before any error text
+is reported, the registry and proxy credentials are replaced by `[masked]`, as they are, as base64 (alone
+and as a `user:password` pair) and percent-encoded.
+
+**The result**, one `PUT` to `result_url` with `Content-Encoding: gzip` (sent again only on a network error
+or a 5xx, as every result is):
+
+```json
+{"schema": 1, "status": "ok", "runner": 7, "scanner": "trivy 0.77.0",
+ "digest": "sha256:...", "os": {"family": "debian", "version": "13.8"},
+ "package_total": 2, "truncated": false,
+ "packages": [{"purl": "pkg:deb/debian/bsdutils@2.41.5-0%2Bdeb13u1?arch=amd64&distro=debian-13.8&epoch=1",
+               "name": "bsdutils", "source": "util-linux", "source_version": "2.41.5-0+deb13u1"},
+              {"purl": "pkg:maven/com.google.code.gson/gson@2.15.0", "name": "com.google.code.gson:gson"}]}
+```
+
+`name` is the package's name exactly as the scanner read it, capitals kept: a purl writes Go and npm names
+in lower case, so whoever compares names uses `name` and never rewrites it. A forwarder sends it too.
+`source`, `source_version` (`[epoch:]version[-release]`) and `module` appear when the distribution names
+them. `os` is `null` for an image with no known distribution, `digest` is `null` when the registry named
+none, and an image with nothing recognisable is `ok` with no packages. Past `max_packages` the list is cut,
+`package_total` still counts them all and `truncated` says so. Nothing else about the image is in the result:
+no file path, licence, label, environment or layer. The filter is `verifier/trivy/packages.jq`.
+
+A scan that could not be read is never `ok`:
+
+```json
+{"schema": 1, "status": "failed", "runner": 7, "scanner": "trivy 0.77.0",
+ "reason": "denied", "runner_error": "at most 500 characters"}
+```
+
+| `reason` | when |
+| --- | --- |
+| `denied` | the registry refused the credential (401, 403, `UNAUTHORIZED`, `DENIED`) |
+| `not_found` | no such repository or manifest |
+| `rate_limited` | the registry's pull limit |
+| `no_platform` | the image has neither platform |
+| `too_large` | the image is over `max_image_size`, Trivy's list is over 100,000,000 bytes, or the result is over 2,000,000 bytes compressed or 8,000,000 plain (nothing of the list is then sent) |
+| `timeout` | the run's clock or Trivy's own |
+| `memory` | killed for memory (exit 137 or Go's own message) |
+| `registry` | the registry, or the way to it (the proxy included), failed |
+| `scanner` | anything else, a list that is missing or is not CycloneDX included |
+| `bootstrap` | the bootstrap is not what this section says |
+
 ## Running it in your own account
 
 The runner is the same image and the same contract. Only the starter differs: instead of
@@ -1105,7 +1208,7 @@ that only dispatches, so the 15-minute Lambda limit never applies to a run).
 ## Images
 
 One per runtime: `elixir`, `node` (JavaScript and TypeScript), `python`, `go`, `java`,
-`php`, `rust`, `ruby`. Each is built from `verifier/images/<runtime>/Dockerfile` with `verifier/` as the
+`php`, `rust`, `ruby`, `scanner`. Each is built from `verifier/images/<runtime>/Dockerfile` with `verifier/` as the
 context, from a base pinned by the digest of its multi-arch index (a tag its publisher
 re-points, so the refresh below can move it), for both `amd64` and `arm64`, each on a native
 runner, and published on its own: one runtime failing never stops another. The leg that builds an image contract-tests it, scans it
@@ -1133,6 +1236,15 @@ reads a repository's `rust-toolchain` file and downloads what it names). `ruby` 
 slim image and its Bundler. The `python` image also carries **uv, Poetry and Pipenv** under
 `/opt/lock-tools`, off the `PATH`, so a repository's own `poetry` in a verification is never shadowed
 (`images/python/install-lock-tools.sh`, hash-locked; "Bumping the lockfile tools" below).
+
+The `scanner` image serves image scans only and carries no semgrep and no compiler. It holds **Trivy 0.77.0**
+at `/opt/trivy/bin/trivy`, pinned by version and by the sha256 of each architecture's release archive
+(`verifier/trivy/trivy.lock`; the build fails when the archive does not match), the filter
+`/opt/trivy/packages.jq` and an **empty Java index** under `/opt/trivy/java-db` (`verifier/trivy/empty-java-db.sh`:
+the schema and no rows, with a `NextUpdate` in 2099). Trivy only lists packages: it is given no `--scanners`
+and downloads no vulnerability database. Without the Java index one JAR in an image ends the whole listing;
+with the empty one a JAR is listed by the Maven coordinates it carries, and one that carries none is left out.
+All of it is root's and closed to group and other.
 
 Every other image also carries **semgrep**, the tool the scan mode runs and a profile's `analysis`
 commands can use (`images/*/Dockerfile` runs `semgrep/install-semgrep.sh`, with the release and

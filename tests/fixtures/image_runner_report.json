@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "status": "ok",
+  "digest": "sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7",
+  "os": {
+    "family": "debian",
+    "version": "13.8"
+  },
+  "package_total": 7,
+  "truncated": false,
+  "packages": [
+    {
+      "purl": "pkg:deb/debian/bsdutils@2.41.5-0%2Bdeb13u1?arch=amd64&distro=debian-13.8&epoch=1",
+      "name": "bsdutils",
+      "source": "util-linux",
+      "source_version": "2.41.5-0+deb13u1"
+    },
+    {
+      "purl": "pkg:deb/debian/libaudit-common@4.0.2-2%2Bdeb13u1?arch=all&distro=debian-13.8&epoch=1",
+      "name": "libaudit-common",
+      "source": "audit",
+      "source_version": "1:4.0.2-2+deb13u1"
+    },
+    {
+      "purl": "pkg:deb/debian/liblastlog2-2@2.41.5-0%2Bdeb13u1?arch=amd64&distro=debian-13.8",
+      "name": "liblastlog2-2",
+      "source": "util-linux",
+      "source_version": "2.41.5-0+deb13u1"
+    },
+    {
+      "purl": "pkg:deb/debian/libssl3t64@3.5.9-1~deb13u1?arch=amd64&distro=debian-13.8",
+      "name": "libssl3t64",
+      "source": "openssl",
+      "source_version": "3.5.9-1~deb13u1"
+    },
+    {
+      "purl": "pkg:deb/debian/login@4.16.0-2%2Breally2.41.5-0%2Bdeb13u1?arch=amd64&distro=debian-13.8&epoch=1",
+      "name": "login",
+      "source": "util-linux",
+      "source_version": "2.41.5-0+deb13u1"
+    },
+    {
+      "purl": "pkg:pypi/pip@26.2.2",
+      "name": "pip"
+    },
+    {
+      "purl": "pkg:maven/com.google.code.gson/gson@2.15.0",
+      "name": "com.google.code.gson:gson"
+    }
+  ]
+}

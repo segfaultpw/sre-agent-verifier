@@ -1,6 +1,8 @@
 version: 2
 updates:
-  # The runtime images (verifier/images/<runtime>: elixir, node, python, go, java, php).
+  # The runtime images (verifier/images/<runtime>: elixir, node, python, go, java, php, rust, ruby, scanner).
+  # Trivy in the scanner image is pinned by version and checksum (verifier/trivy/trivy.lock) and is
+  # not watched here: a new release is a deliberate change (README, "The scanner image").
   # Each pins its base by digest, so a base that gets a security fix is only ever picked
   # up when somebody changes the digest; this is that somebody, weekly, as one reviewed
   # pull request. The weekly rebuild (.github/workflows/verifier-images.yml) re-resolves

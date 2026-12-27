@@ -23,6 +23,7 @@ One per runtime, multi-arch (`amd64` and `arm64`):
 | PHP | `ghcr.io/segfaultpw/sre-agent-verifier-php` |
 | Rust (lockfile runs only) | `ghcr.io/segfaultpw/sre-agent-verifier-rust` |
 | Ruby (lockfile runs only) | `ghcr.io/segfaultpw/sre-agent-verifier-ruby` |
+| Image scanner (image scans only) | `ghcr.io/segfaultpw/sre-agent-verifier-scanner` |
 
 Pin an image by digest, never by tag. SRE Agent tells you which digests it accepts and,
 when one is retired, which one to move to.
@@ -74,6 +75,11 @@ manifest is put back and checked, and what a tool would run or build from your r
 it starts, except that Bundler evaluates your `Gemfile` and Poetry may build the version it was asked for
 (see "The kinds of version 6" in the contract).
 
+Since runner version 7 the same image can also run an **image scan**: no repository, one container image
+pulled from its registry by Trivy and the list of its packages (names, versions, distribution and digest)
+reported once. It runs nothing of the image, hands a registry password to Trivy through its environment
+only, and is served by the `scanner` image (see "Image mode" in the contract).
+
 The runner is root and a repository's commands are not, so it never executes anything those
 commands could have written: everything it runs as root is looked up on one fixed `PATH`, set
 before its first command and never taken from the image, and it refuses to start (exit `2`)
@@ -93,6 +99,42 @@ Every image is built from a base pinned by digest, contract-tested inside the im
 vulnerability blocks publishing. The images are rebuilt every week so operating system and
 toolchain fixes reach them without anyone touching the Dockerfiles. See
 [`.github/workflows/verifier-images.yml`](.github/workflows/verifier-images.yml).
+
+## The scanner image
+
+The `scanner` image lists the packages of a container image. It holds [Trivy](https://trivy.dev) 0.77.0 as a
+package lister only (no vulnerability database; SRE Agent matches the list against advisories on its side).
+Trivy is pinned by the checksums in `verifier/trivy/trivy.lock`. A line that says `UNPINNED` or does not match
+the downloaded archive fails the build, so no unchecked binary is ever published. To pin it, or to move to
+another release (then change the version in the Dockerfile, the lock and `IMAGE_SCANNER` in `run.sh`), put the
+two lines this prints in place of the lock's two, keeping its comment, which names the URL they came from:
+
+```bash
+curl -fsSL https://github.com/aquasecurity/trivy/releases/download/v0.77.0/trivy_0.77.0_checksums.txt \
+  | grep -E '  trivy_0\.77\.0_Linux-(64bit|ARM64)\.tar\.gz$' | LC_ALL=C sort -k2
+```
+
+To build the image for both architectures and smoke-test it (needs Docker and the network):
+
+```bash
+docker build -f verifier/images/scanner/Dockerfile -t verifier-contract-scanner:local verifier/
+docker buildx build --platform linux/amd64,linux/arm64 -f verifier/images/scanner/Dockerfile verifier/
+bash verifier/test/contract.sh scanner
+for image in python:3.13-slim maven:3-eclipse-temurin-21; do
+  docker save "$image" -o /tmp/smoke.tar
+  docker run --rm --network none -v /tmp/smoke.tar:/smoke.tar:ro --entrypoint bash verifier-contract-scanner:local -c '
+    mkdir -p /tmp/cache/java-db && cp /opt/trivy/java-db/* /tmp/cache/java-db/ &&
+    /opt/trivy/bin/trivy image --format cyclonedx --offline-scan --skip-java-db-update --disable-telemetry \
+      --skip-version-check --cache-dir /tmp/cache --output /tmp/out.json --input /smoke.tar &&
+    jq -c -f /opt/trivy/packages.jq /tmp/out.json | jq "{os, package_total, truncated}" &&
+    test ! -e /tmp/cache/db'
+done
+docker run --rm --entrypoint bash verifier-contract-scanner:local -c '
+  mkdir -p /tmp/cache/java-db && cp /opt/trivy/java-db/* /tmp/cache/java-db/ &&
+  /opt/trivy/bin/trivy image --image-src remote --format cyclonedx --offline-scan --skip-java-db-update \
+    --disable-telemetry --skip-version-check --max-image-size 10GB --platform linux/arm64 --cache-dir /tmp/cache \
+    --output /tmp/out.json -- public.ecr.aws/docker/library/alpine:3.22 && jq ".os" <(jq -f /opt/trivy/packages.jq /tmp/out.json)'
+```
 
 ## Running verification in your own account
 
@@ -114,7 +156,8 @@ python images, the scanner exception), the scripts the Dockerfiles run, this rep
 workflow, and the runner's session mode and network rule (`run.sh` driven against a loopback
 platform and a local proxy, in `tests/test_session.py` and `tests/test_session_network.py`),
 and that the runner never executes a program the repository could have planted
-(`tests/test_root_path.py`), and scan mode (`tests/test_scan.py`), lockfile mode
+(`tests/test_root_path.py`), and scan mode (`tests/test_scan.py`), image mode (`tests/test_image.py`
+against a stand-in for Trivy) and the scanner image's filter and pins (`tests/test_trivy.py`), lockfile mode
 (`tests/test_lockfile.py` against a stand-in for each package manager, `tests/test_lockfile_real_tools.py`
 against the real npm, Yarn 1, pnpm, Go, uv, Poetry, Pipenv, Cargo and Bundler on a local registry, when the
 host has them, `tests/test_lockfile_kinds.py` for the kinds of version 6 against stand-ins, and

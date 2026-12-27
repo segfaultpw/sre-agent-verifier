@@ -52,7 +52,7 @@ class StepsTest(KindCase):
         fx = dict(KINDS[name], dir=directory)
         platform, report = self.ran(fx)
         self.assertEqual(report["status"], "ok", json.dumps(report)[:1500])
-        self.assertEqual(report["runner"], 6)
+        self.assertEqual(report["runner"], 7)
         lock = self.path_of(fx, fx["lock"])
         self.assertEqual([f["path"] for f in report["files"]], [lock], "the lockfile alone, never the manifest")
         self.assertEqual(self.file_of(report, lock), fx["after"])

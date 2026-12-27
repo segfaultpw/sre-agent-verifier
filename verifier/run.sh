@@ -9,6 +9,8 @@
 # lockfile, and the lockfile and its manifest reported back (see "Lockfile mode").
 # Version 6 adds five lockfile kinds (uv, Poetry, Pipenv, Cargo, Bundler), each a short list of
 # commands the runner chooses; for those the manifest is put back and only the lockfile returned.
+# Version 7 adds image mode: no repository, one container image whose packages Trivy lists and the
+# runner reports (see "Image mode").
 # The contract it implements is verifier/contract.md; read that first.
 #
 # Trust model in one paragraph: this script holds a read-only token and a one-time
@@ -85,7 +87,7 @@ if [ -n "${VERIFIER_PROXY_URL:-}" ]; then
     exit 2
   fi
 fi
-RUNNER_VERSION=6
+RUNNER_VERSION=7
 
 EXCERPT_FLOOR=400
 RESULT_BUDGET=56000
@@ -3339,6 +3341,276 @@ lockfile_main() {
 }
 
 # ---------------------------------------------------------------------------
+# Image mode (runner version 7). No repository: Trivy pulls ONE container image from its registry
+# and lists the packages in it, and the list is reported once. It is given no vulnerability database
+# (the platform matches) and nothing of the image is run. The image reference is a customer's text
+# and becomes a host Trivy connects to, so it is checked before anything starts and passed after
+# `--`. A registry password reaches Trivy through its environment only (the pipe on descriptor 3,
+# as the proxy credential does): it is on no command line, in no file the runner writes and, after
+# masking, in no log line and no error that is reported. The list is reduced by packages.jq, run as
+# the unprivileged user, so nothing else about the image (paths, labels, environment, layers)
+# leaves. A listing that could not be read is a failure with a reason word, never an empty image.
+# ---------------------------------------------------------------------------
+IMAGE_SCANNER="trivy 0.77.0"
+# What the platform takes of one result, and the most of Trivy's own file that is parsed.
+IMAGE_SBOM_MAX_BYTES=100000000
+IMAGE_REPORT_MAX_BYTES=8000000
+IMAGE_WIRE_MAX_BYTES=2000000
+IMAGE_ERROR_CHARS=500
+IMAGE_SECRETS=()
+IMAGE_PULL_CRED=""
+
+IMAGE_VALID='
+  ((.result_url | type) == "string") and (.result_url | length > 0)
+  and (((.wall_clock_seconds // 600) | type) == "number")
+  and ((.image | type) == "object")
+  and ((.image.ref | type) == "string") and (.image.ref | test("\\A[a-z0-9][A-Za-z0-9._:/@-]{0,511}\\z"))
+  and (.image.ref | contains("://") | not)
+  and (.image.ref | test("\\A[^@]*(@sha256:[0-9a-f]{64})?\\z"))
+  and ((.image.platforms | type) == "array") and (.image.platforms | length >= 1 and length <= 2)
+  and all(.image.platforms[]; (type == "string") and test("\\Alinux/[a-z0-9]{1,16}(/v[0-9])?\\z"))
+  and ((.image.max_image_size | type) == "string") and (.image.max_image_size | test("\\A[1-9][0-9]{0,3}(MB|GB)\\z"))
+  and ((.image.max_packages | type) == "number")
+  and (.image.max_packages | . >= 1 and . <= 20000 and . == floor)
+  and (.registry_auth == null
+       or ((.registry_auth | type) == "object"
+           and all(.registry_auth.username, .registry_auth.password;
+                   (type == "string") and (length >= 1 and length <= 16384) and (explode | all(. >= 32 and . != 127)))))
+'
+
+# $1 Trivy's file, $2 the most bytes of it, $3 the most packages, $4 packages.jq. A file without the
+# format's own name is not a listing: an empty answer must never read as an image with nothing in it.
+IMAGE_REDUCE_SCRIPT='
+[ -f "$1" ] && [ ! -L "$1" ] || exit 3
+size=$(stat -c %s -- "$1") || exit 3
+[ "$size" -le "$2" ] || exit 4
+jq -e ".bomFormat == \"CycloneDX\"" "$1" >/dev/null || exit 3
+exec jq -c --argjson max "$3" -f "$4" "$1"
+'
+
+# The proxy credentials of an image scan: the runner's own, for the platform, and `pull`, which the
+# platform's proxy opens to the image's registry alone and which is all Trivy gets.
+read_image_proxy_credentials() {
+  [ -n "$PROXY_ENDPOINT" ] || return 0
+  json_string "$1" '.proxy.user'
+  PROXY_USER=$REPLY
+  json_string "$1" '.proxy.runner'
+  RUNNER_CRED=$REPLY
+  json_string "$1" '.proxy.pull'
+  IMAGE_PULL_CRED=$REPLY
+  if [ -n "$PROXY_USER" ] && [ -n "$RUNNER_CRED" ]; then
+    proxy_url "$PROXY_USER" "$RUNNER_CRED"
+    RUNNER_PROXY_URL=$REPLY
+  fi
+}
+
+# image_secret_forms USER SECRET: the spellings in which SECRET could show up in an error text, added
+# to IMAGE_SECRETS, the longer ones first: with its user as a Basic header, as base64 (the padding
+# left off, so that both forms match), percent-encoded, and as it is. Built with the shell's own
+# printf and a pipe: a secret is never an argument of a program.
+image_secret_forms() {
+  local user=$1 secret=$2 encoded
+  [ -n "$secret" ] || return 0
+  if [ -n "$user" ]; then
+    encoded=$(printf '%s:%s' "$user" "$secret" | base64 -w0)
+    IMAGE_SECRETS+=("${encoded%%=*}")
+  fi
+  encoded=$(printf '%s' "$secret" | base64 -w0)
+  IMAGE_SECRETS+=("${encoded%%=*}")
+  uri_encode "$secret"
+  IMAGE_SECRETS+=("$REPLY" "$secret")
+}
+
+# image_mask TEXT: TEXT with every credential of this run replaced, in REPLY.
+image_mask() {
+  local text=$1 secret
+  for secret in "${IMAGE_SECRETS[@]}"; do
+    [ -n "$secret" ] && text=${text//"$secret"/[masked]}
+  done
+  REPLY=$text
+}
+
+# image_reason TEXT: the reason word for what Trivy printed, in REPLY. The patterns are the texts
+# Trivy 0.77.0 prints. A proxy that refuses the host reads `Get "https://..": Forbidden`, which is
+# the registry not reached and not the registry denying the pull.
+image_reason() {
+  case "$1" in
+    *TOOMANYREQUESTS* | *toomanyrequests* | *"unexpected status code 429"* | *"429 Too Many Requests"*) REPLY=rate_limited ;;
+    *"no child with platform"*) REPLY=no_platform ;;
+    *"exceeds maximum allowed size"*) REPLY=too_large ;;
+    *"out of memory"* | *"cannot allocate memory"*) REPLY=memory ;;
+    *"context deadline exceeded"* | *"Provide a higher timeout value"*) REPLY="timeout" ;;
+    *MANIFEST_UNKNOWN* | *NAME_UNKNOWN* | *NOT_FOUND* | *"unexpected status code 404"*) REPLY=not_found ;;
+    *UNAUTHORIZED* | *"DENIED:"* | *" 401 "* | *"unexpected status code 401"* | *"unexpected status code 403"*) REPLY=denied ;;
+    *"remote error"* | *'Get "'* | *"dial tcp"* | *proxyconnect*) REPLY=registry ;;
+    *) REPLY=scanner ;;
+  esac
+}
+
+# image_upload: $OUT/image-result.json, compressed, sent once, and the runner's end.
+image_upload() {
+  if put_json "$RESULT_CONFIG" "$OUT/image-result.json.gz" gzip; then
+    log "result accepted"
+    exit 0
+  fi
+  case "$PUT_CODE" in 000 | 5??) ;; *) log "result refused ($PUT_CODE)" ;; esac
+  exit 1
+}
+
+# image_fail REASON TEXT: TEXT is already masked (or the runner's own words).
+image_fail() {
+  local text
+  log "image scan failed: $1"
+  text=$(printf '%s' "$2" | tr -d '\000-\010\013\014\016-\037\177')
+  if [ "${#text}" -gt "$IMAGE_ERROR_CHARS" ]; then text=${text: -$IMAGE_ERROR_CHARS}; fi
+  jq -nc --arg reason "$1" --arg error "$text" --arg scanner "$IMAGE_SCANNER" --argjson version "$RUNNER_VERSION" \
+    '{schema: 1, status: "failed", runner: $version, scanner: $scanner, reason: $reason, runner_error: $error}' \
+    >"$OUT/image-result.json"
+  gzip -c -n "$OUT/image-result.json" >"$OUT/image-result.json.gz"
+  image_upload
+}
+
+# image_scanner_failed: the step that ran Trivy did not end well. Its standard error (which may
+# hold a credential) is read, removed, masked whole and only then cut.
+image_scanner_failed() {
+  local raw="" longest=0 secret size
+  size=$(wc -c <"$OUT/trivy.err")
+  raw=$(tr -d '\000' <"$OUT/trivy.err")
+  rm -f "$OUT/trivy.err"
+  if [ "$size" -ge "$STEP_ERR_CAP" ]; then
+    # Cut off by the cap, possibly in the middle of a secret that masking would then miss.
+    for secret in "${IMAGE_SECRETS[@]}"; do
+      if [ "${#secret}" -gt "$longest" ]; then longest=${#secret}; fi
+    done
+    raw=${raw:0:${#raw}>longest?${#raw}-longest:0}
+  fi
+  image_reason "$raw"
+  IMAGE_REASON=$REPLY
+  image_mask "$raw"
+  IMAGE_ERROR=$REPLY
+}
+
+image_main() {
+  local result_url valid=yes wall_clock ref="" max_size="" max_packages=0 username="" password="" platforms=() platform
+  local trivy="$LF_TOOL_ROOT/opt/trivy/bin/trivy" trivy_dir="$LF_TOOL_ROOT/opt/trivy" rc list="$OUT/image-list.json"
+  json_string "$BOOTSTRAP_FILE" '.result_url'
+  result_url=$REPLY
+  if [ -z "$result_url" ]; then
+    log "the image bootstrap names no result URL; nothing can be reported"
+    exit 1
+  fi
+  read_image_proxy_credentials "$BOOTSTRAP_FILE"
+  if ! curl_config "$RESULT_CONFIG" "$result_url"; then exit 1; fi
+  log "image mode"
+
+  jq -e "$IMAGE_VALID" "$BOOTSTRAP_FILE" >/dev/null 2>&1 || valid=no
+  if [ "$valid" = yes ]; then
+    ref=$(jq -r '.image.ref' "$BOOTSTRAP_FILE")
+    mapfile -t platforms < <(jq -r '.image.platforms[]' "$BOOTSTRAP_FILE")
+    max_size=$(jq -r '.image.max_image_size' "$BOOTSTRAP_FILE")
+    max_packages=$(jq -r '.image.max_packages | floor' "$BOOTSTRAP_FILE")
+    username=$(jq -r '.registry_auth.username // ""' "$BOOTSTRAP_FILE")
+    password=$(jq -r '.registry_auth.password // ""' "$BOOTSTRAP_FILE")
+  fi
+  wall_clock=$(jq -r '((.wall_clock_seconds // 600) | floor) as $w | [[$w, 31] | max, 3600] | min' "$BOOTSTRAP_FILE" 2>/dev/null)
+  case "$wall_clock" in '' | *[!0-9]*) wall_clock=600 ;; esac
+  # The registry password has been read; the response that carried it is removed before anything runs.
+  rm -f "$BOOTSTRAP_FILE"
+  # The upload needs its own thirty seconds at the end.
+  DEADLINE=$((wall_clock - 30))
+
+  if [ -n "$PROXY_ENDPOINT" ] && { [ -z "$PROXY_USER" ] || [ -z "$RUNNER_CRED" ] || [ -z "$IMAGE_PULL_CRED" ]; }; then
+    image_fail bootstrap "the image bootstrap carries no proxy credentials, so nothing can be fetched"
+  fi
+  if [ "$valid" != yes ]; then image_fail bootstrap "the image bootstrap is not what the contract says, so nothing was run"; fi
+  if [ -n "$RUNNER_ERROR" ]; then image_fail scanner "$RUNNER_ERROR"; fi
+
+  IMAGE_SECRETS=()
+  image_secret_forms "$username" "$password"
+  image_secret_forms "$PROXY_USER" "$RUNNER_CRED"
+  image_secret_forms "$PROXY_USER" "$IMAGE_PULL_CRED"
+  IMAGE_SECRETS+=("$username" "$PROXY_USER")
+
+  # Trivy's cache, home and temporary directory are the unprivileged user's, made by that user; the
+  # empty Java index is copied into the cache, where Trivy opens it.
+  REPO="$WORK/image"
+  if [ -n "$SANDBOX_UID" ]; then
+    chmod 0711 "$WORK"
+    install -d -o "$SANDBOX_UID" -g "$SANDBOX_GID" -m 0700 "$REPO"
+  else
+    install -d -m 0700 "$REPO"
+  fi
+  if ! sandbox_op "$BASH" -c 'mkdir -p cache/java-db home tmp && cp -- "$1/trivy-java.db" "$1/metadata.json" cache/java-db/' bash "$trivy_dir/java-db"; then
+    image_fail scanner "the scanner's working directory could not be prepared"
+  fi
+
+  NETWORK=false
+  SETUP_CRED=""
+  CHECKS_CRED=""
+  MODE_ENV=("HOME=$REPO/home" "TMPDIR=$REPO/tmp")
+  use_step_env checks
+  if [ -n "$PROXY_ENDPOINT" ]; then
+    proxy_url "$PROXY_USER" "$IMAGE_PULL_CRED"
+    STEP_PROXY_ENV=("HTTP_PROXY=$REPLY" "HTTPS_PROXY=$REPLY" "http_proxy=$REPLY" "https_proxy=$REPLY"
+      "NO_PROXY=localhost,127.0.0.1,::1" "no_proxy=localhost,127.0.0.1,::1")
+  else
+    STEP_PROXY_ENV=("${TASK_PROXY_ENV[@]}")
+  fi
+  if [ -n "$password" ]; then STEP_PROXY_ENV+=("TRIVY_USERNAME=$username" "TRIVY_PASSWORD=$password"); fi
+
+  IMAGE_REASON=no_platform IMAGE_ERROR=""
+  for platform in "${platforms[@]}"; do
+    sandbox_op rm -f -- "$REPO/sbom.json"
+    STEP_ARGV=("$trivy" image --image-src remote --format cyclonedx --offline-scan --skip-java-db-update
+      --disable-telemetry --skip-version-check --timeout "$((wall_clock - 30))s" --max-image-size "$max_size"
+      --platform "$platform" --cache-dir "$REPO/cache" --output "$REPO/sbom.json" -- "$ref")
+    STEP_ERR_LOG="$OUT/trivy.err" run_step trivy "" "" no no
+    STEP_ARGV=()
+    rm -f "$OUT"/step-*.log
+    if [ "$LAST_STATUS" = pass ]; then
+      rm -f "$OUT/trivy.err"
+      IMAGE_REASON=""
+      break
+    fi
+    if [ ! -f "$OUT/trivy.err" ]; then
+      # The clock ran out before the step could start.
+      image_fail timeout "the scanner was cut off by the run's clock"
+    fi
+    image_scanner_failed
+    case "$LAST_STATUS" in
+      timeout) image_fail timeout "the scanner was cut off by the run's clock. $IMAGE_ERROR" ;;
+      limit)
+        if [ "$LAST_LIMIT" = memory ]; then image_fail memory "the scanner was killed, most likely for running out of memory. $IMAGE_ERROR"; fi
+        image_fail scanner "the scanner wrote more than it may. $IMAGE_ERROR"
+        ;;
+    esac
+    if [ "$LAST_RC" = 127 ]; then image_fail scanner "the scanner is not installed in this image"; fi
+    [ "$IMAGE_REASON" = no_platform ] || break
+  done
+  if [ -n "$IMAGE_REASON" ]; then image_fail "$IMAGE_REASON" "$IMAGE_ERROR"; fi
+
+  OP_STDOUT="$list" sandbox_op "$BASH" -c "$IMAGE_REDUCE_SCRIPT" bash "$REPO/sbom.json" "$IMAGE_SBOM_MAX_BYTES" "$max_packages" "$trivy_dir/packages.jq"
+  rc=$?
+  OP_STDOUT=/dev/null
+  case "$rc" in
+    0) ;;
+    4) image_fail too_large "the scanner's list is over $IMAGE_SBOM_MAX_BYTES bytes" ;;
+    124) image_fail timeout "the run's clock ran out while the list was being read" ;;
+    137) image_fail memory "reading the list was killed, most likely for running out of memory" ;;
+    *) image_fail scanner "the scanner left no list of packages that could be read" ;;
+  esac
+
+  jq -c --arg scanner "$IMAGE_SCANNER" --argjson version "$RUNNER_VERSION" '. + {runner: $version, scanner: $scanner}' \
+    "$list" >"$OUT/image-result.json" || image_fail scanner "the list of packages could not be read"
+  gzip -c -n "$OUT/image-result.json" >"$OUT/image-result.json.gz"
+  if [ "$(wc -c <"$OUT/image-result.json")" -gt "$IMAGE_REPORT_MAX_BYTES" ] ||
+    [ "$(wc -c <"$OUT/image-result.json.gz")" -gt "$IMAGE_WIRE_MAX_BYTES" ]; then
+    image_fail too_large "the package list is over the $IMAGE_WIRE_MAX_BYTES bytes compressed, or $IMAGE_REPORT_MAX_BYTES plain, that the platform takes"
+  fi
+  image_upload
+}
+
+# ---------------------------------------------------------------------------
 # The bootstrap: one GET of the one URL the task was started with. Everything the
 # task needs comes back over HTTPS and nothing of it was in the RunTask request. The
 # URL goes to curl through a file, like the result URL later. ?runner=3 tells the
@@ -3348,20 +3620,22 @@ lockfile_main() {
 if [ -n "$PROXY_ENDPOINT" ]; then
   # Until the bootstrap is claimed the only credential is the URL's own signature, good
   # for the platform host and nothing else.
-  # The path names what is being started: `/verifier/<id>/..` a run, and `sessions/`, `scans/` or
-  # `lockfiles/` before the id a session, a scan or a lockfile run. The proxy user is `<kind>:<id>`.
-  BOOTSTRAP_RE='/verifier/((sessions|scans|lockfiles)/)?([^/?#]+)/([^/?#]+)/bootstrap([?#].*)?$'
+  # The path names what is being started: `/verifier/<id>/..` a run, and `sessions/`, `scans/`,
+  # `lockfiles/` or `images/` before the id a session, a scan, a lockfile run or an image scan. The
+  # proxy user is `<kind>:<id>`.
+  BOOTSTRAP_RE='/verifier/((sessions|scans|lockfiles|images)/)?([^/?#]+)/([^/?#]+)/bootstrap([?#].*)?$'
   if [[ "$BOOTSTRAP_URL" =~ $BOOTSTRAP_RE ]]; then
     case "${BASH_REMATCH[2]}" in
       sessions) pre_kind=session ;;
       scans) pre_kind=scan ;;
       lockfiles) pre_kind=lockfile ;;
+      images) pre_kind=image ;;
       *) pre_kind=run ;;
     esac
     proxy_url "$pre_kind:${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"
     RUNNER_PROXY_URL=$REPLY
   else
-    log "the bootstrap URL names no run, session, scan or lockfile run, so the proxy cannot be authenticated to"
+    log "the bootstrap URL names no run, session, scan, lockfile run or image scan, so the proxy cannot be authenticated to"
     exit 1
   fi
 fi
@@ -3405,6 +3679,11 @@ fi
 
 if jq -e '.mode == "lockfile"' "$BOOTSTRAP_FILE" >/dev/null 2>&1; then
   lockfile_main
+  exit 0
+fi
+
+if jq -e '.mode == "image"' "$BOOTSTRAP_FILE" >/dev/null 2>&1; then
+  image_main
   exit 0
 fi
 
