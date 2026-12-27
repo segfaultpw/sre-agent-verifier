@@ -789,24 +789,34 @@ is never a reason to move anything) and then, stopping at the first command that
    `yarn up --mode=update-lockfile -- <name>@<operator><version>` (Berry, keeping the range's `^`, `~` or
    exact form). One the manifest names on another major is the project's own and is not moved.
 2. What still holds an old copy is pinned for one install and then released: an override keyed
-   `<name>@^<major>` (npm `overrides`; pnpm 10 and earlier `pnpm.overrides`; pnpm 11 and later
+   `<name>@^<major>`, or `<name>@>=<major>.0.0 <<version>` when the lockfile already holds a copy above the
+   version on the same line, so that a dependent asking for more is not taken back down (an npm project's own
+   dependency keeps `^<major>`, because npm requires its override to match) (npm `overrides`; pnpm 10 and earlier `pnpm.overrides`; pnpm 11 and later
    `pnpm-workspace.yaml`, which the file is restored to or removed from afterwards, after reading the
    workspace's own overrides with `pnpm config get overrides --json`), a Yarn Berry `resolutions` entry for
    each descriptor that holds an old copy, or a Yarn 1 `resolutions` entry `**/<name>` (`**/<parent>/<name>`
-   when the lockfile also holds another major). The install is `npm install --package-lock-only ...`,
+   when the lockfile also holds another major or a copy above the version). The entries of one package are
+   written together, replacing the project's own for it. The install is `npm install --package-lock-only ...`,
    `pnpm install --lockfile-only --ignore-scripts --ignore-pnpmfile --no-frozen-lockfile`,
    `yarn install --ignore-scripts --ignore-engines --non-interactive --no-progress` or
    `yarn install --mode=update-lockfile`. The manifest is then put back and installed again: where every
    dependent's range allows the version, the lockfile keeps it and the manifest is unchanged. Berry resolves a
    released descriptor to the newest version of its range, so it is set to the version asked for with
-   `yarn set resolution <descriptor> npm:<version>`.
+   `yarn set resolution <descriptor> npm:<version>`, unless the descriptor's range starts above it.
 3. A package some dependent's range does not allow is left pinned: **the override or resolution stays in
    `package.json`**, naming exactly that package at that version. The result says so (`overrides`, and the
    first sentence of `excerpt`). pnpm 11 and later keeps overrides in `pnpm-workspace.yaml`, which the runner
    may not return, so there the run is `failed` and says that a dependency's range does not allow the version.
-4. Afterwards, besides step 7, no old copy of a requested package may remain and no copy on another major may
-   have disappeared; either is a `failed`. A package the lockfile holds only on other majors than the
-   target's is a `failed` ("never moved to another major").
+4. Afterwards, in place of step 7's "the version asked for": no old copy of a requested package may remain, and
+   each requested package is listed at the version asked for **or a higher one on the same breaking line** (the
+   major; below 1.0 the minor too; below 0.1 only the exact version), as happens when another package in the
+   list, or one already there, asks for more. A package an old copy of which was there and which no longer has any
+   copy on that major (its dependent was updated away from it) passes too. Both are reported in `resolved` and in
+   the excerpt. A copy on another major may disappear only when every package that used it is gone or still uses
+   that major; a dependent that now resolves to another major is a `failed` that names it (and so is a copy
+   whose users the lockfile does not tell). A package the lockfile holds only on other majors than the target's
+   is a `failed` ("never moved to another major"). A failure names who asks for the version that stays, with
+   their range where the lockfile records it (a package and its version, or the project file).
 
 ### The kinds of version 6
 
@@ -1032,9 +1042,14 @@ The result, `PUT` once to `result_url` as `Content-Type: application/json` with 
   "excerpt": "the tail of the tool's output",
   "runner": 6,
   "runner_error": "only when the runner could not do it",
-  "overrides": [{"name": "left-pad", "version": "1.3.0"}]
+  "overrides": [{"name": "left-pad", "version": "1.3.0"}],
+  "resolved": [{"name": "vite", "asked": "8.2.5", "version": "8.2.6"}]
 }
 ```
+
+`resolved` is present only on an `ok` result of npm, Yarn or pnpm in which a requested package did not end
+exactly at the version asked for: `version` is the higher version it is at, or `""` when the package no longer
+has a copy on that major. A reader may ignore it; the `excerpt` says the same.
 
 `overrides` is present only on an `ok` result of npm, Yarn or pnpm whose `package.json` now holds an override or
 resolution (the packages it names). A reader may ignore it; the `excerpt` begins with the same sentence.
@@ -1043,8 +1058,9 @@ resolution (the packages it names). A reader may ignore it; the `excerpt` begins
 takes `schema` 1, one of the three `status` words and a `files` list of at most two entries whose `path` is
 exactly one of the two paths the bootstrap named, each at most once.
 
-* `status` is `ok` (the lockfile names every requested package at its version and at least one of the two
-  files changed), `unchanged` (it already did and neither file changed: `files` is empty) or `failed`.
+* `status` is `ok` (the lockfile names every requested package at its version, or for npm, Yarn and pnpm as step 4
+  above allows, and at least one of the two files changed), `unchanged` (it already did and neither file
+  changed: `files` is empty) or `failed`.
 * `files` holds **only a file that changed**, at most the lockfile and the manifest, each at its given path,
   each non-empty UTF-8 text with no NUL byte and at most 16,000,000 bytes, base64 without line breaks. **It is
   `[]` unless `status` is `ok`**: a `failed` and an `unchanged` result never carry a file. For Go the two

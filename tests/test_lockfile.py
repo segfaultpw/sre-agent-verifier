@@ -132,7 +132,8 @@ class VersionCheckTest(LockfileCase):
                 report = self.report(platform)
                 self.assertEqual(report["status"], "failed", json.dumps(report)[:800])
                 self.assertEqual(report["files"], [])
-                self.assertIn("does not list", report["excerpt"])
+                # npm, Yarn and pnpm say which old copy is left; the others that the version is missing.
+                self.assertIn("is still at 1.0.0 after the command" if fx["tool"] in ("npm", "pnpm", "yarn") else "does not list", report["excerpt"])
                 self.assertNotIn("runner_error", report, "the tool ran: this is not a runner problem")
 
     def test_a_tool_that_writes_another_version_is_a_failure_too(self):
@@ -206,6 +207,57 @@ class VersionCheckTest(LockfileCase):
                 self.assertRunnerOk(done)
                 self.assertEqual(self.report(platform)["status"], "ok", json.dumps(self.report(platform))[:600])
                 self.assertEqual(self.calls("go")[0], ["get", "--", "example.com/leaf@v%s" % listed])
+
+
+def npm_packages(entries, root):
+    """A package-lock.json whose `packages` are `entries` ({path: (version, dependencies)}) under a root project."""
+    packages = {"": {"name": "app", "version": "1.0.0", "dependencies": root}}
+    for path, (version, deps) in entries.items():
+        packages[path] = dict({"version": version}, **({"dependencies": deps} if deps else {}))
+    return json.dumps({"name": "app", "version": "1.0.0", "lockfileVersion": 3, "packages": packages}, indent=2) + "\n"
+
+
+class NodeVersionCheckTest(LockfileCase):
+    """npm, Yarn and pnpm: a higher version on the same line is the fix all the same, and a copy of another major
+    is only "moved" when a package that used it is still there and now uses another."""
+
+    def run_npm(self, before, after, updates=(("leaf", "1.2.0"),), root=None):
+        fx = dict(FIXTURES["npm"], before=before, after=after, updates=list(updates), manifest_text=json.dumps({"name": "app", "dependencies": root or {}}) + "\n")
+        self.commit_fixture(fx)
+        platform, done = self.run_lockfile(fx)
+        self.assertRunnerOk(done)
+        return self.report(platform)
+
+    def old(self, version="1.0.0"):
+        return npm_packages({"node_modules/leaf": (version, None), "node_modules/dep": ("1.0.0", {"leaf": "^1.0.0"})}, {"dep": "^1.0.0"})
+
+    def test_a_higher_version_on_the_same_line_is_accepted_and_named(self):
+        report = self.run_npm(self.old(), self.old("1.3.0"), root={"dep": "^1.0.0"})
+        self.assertEqual(report["status"], "ok", json.dumps(report)[:1500])
+        self.assertEqual(report["resolved"], [{"name": "leaf", "asked": "1.2.0", "version": "1.3.0"}])
+        self.assertTrue(report["excerpt"].startswith("leaf is at 1.3.0, above the 1.2.0 asked for"), report["excerpt"][:300])
+
+    def test_a_version_on_another_line_is_refused_with_what_is_listed(self):
+        report = self.run_npm(self.old("0.5.0"), self.old("0.7.0"), updates=[("leaf", "0.6.0")], root={"dep": "^1.0.0"})
+        self.assertEqual(report["status"], "failed", json.dumps(report)[:1500])
+        self.assertIn("does not list leaf at 0.6.0 or a higher version on the same line", report["excerpt"])
+        self.assertIn("it lists 0.7.0, which is another line", report["excerpt"])
+
+    def two_majors(self, leaf_old, seven, parent=("1.0.0", "^6.0.0")):
+        entries = {"node_modules/leaf": (leaf_old, None), "node_modules/seven": ("1.0.0", {"leaf": "^7.0.0"}), "node_modules/seven/node_modules/leaf": (seven, None)}
+        entries["node_modules/six"] = (parent[0], {"leaf": parent[1]})
+        return npm_packages(entries, {"six": "^1.0.0", "seven": "^1.0.0"})
+
+    def test_a_copy_that_left_with_the_package_that_used_it_moved_nothing(self):
+        after = npm_packages({"node_modules/leaf": ("7.8.6", None), "node_modules/seven": ("1.0.0", {"leaf": "^7.0.0"}), "node_modules/six": ("1.1.0", {"leaf": "^7.0.0"})}, {"six": "^1.0.0", "seven": "^1.0.0"})
+        report = self.run_npm(self.two_majors("6.3.1", "7.3.0"), after, updates=[("leaf", "7.8.6")])
+        self.assertEqual(report["status"], "ok", json.dumps(report)[:1500])
+
+    def test_a_dependent_that_now_uses_another_major_is_named(self):
+        after = npm_packages({"node_modules/leaf": ("7.8.6", None), "node_modules/seven": ("1.0.0", {"leaf": "^7.0.0"}), "node_modules/six": ("1.0.0", {"leaf": "^6.0.0"})}, {"six": "^1.0.0", "seven": "^1.0.0"})
+        report = self.run_npm(self.two_majors("6.3.1", "7.3.0"), after, updates=[("leaf", "7.8.6")])
+        self.assertEqual(report["status"], "failed", json.dumps(report)[:1500])
+        self.assertIn("would also have moved its copy at 6.3.1, another major (six@1.0.0 would use 7.8.6 instead)", report["excerpt"])
 
 
 class VersionCheckIsBoundedTest(LockfileCase):

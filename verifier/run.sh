@@ -2626,7 +2626,9 @@ lockfile_command() {
 # ---------------------------------------------------------------------------
 
 # The versions of one package among the `name@version` lines of $OUT/lock-set: `stale` are those on
-# the target's major and below it, `others` are those of every other major.
+# the target's major and below it, `others` are those of every other major, `major` are all of the
+# target's major, `higher` those above the target on its breaking line (the major; below 1.0 the
+# minor too; below 0.1 the patch, so there is none), which is a fix that went further than asked.
 LF_AWK_NODE_VERSIONS='
 function core(v) { sub(/[+].*$/, "", v); return v }
 function cmp(a, b,   x, y, i, pa, pb, ra, rb) {
@@ -2650,8 +2652,87 @@ FNR == NR { split($0, row, "\t"); at[row[2]] = row[1]; wanted[row[2]] = row[3]; 
   name = substr($0, 1, length($0) - length(v) - 1)
   if (!(name in wanted) || v !~ /^[0-9]+[.]/) next
   split(v, has, "."); split(wanted[name], wants, ".")
-  if (has[1] + 0 != wants[1] + 0) print at[name] "\tothers\t" v
-  else if (cmp(v, wanted[name]) < 0) print at[name] "\tstale\t" v
+  if (has[1] + 0 != wants[1] + 0) { print at[name] "\tothers\t" v; next }
+  print at[name] "\tmajor\t" v
+  if (cmp(v, wanted[name]) < 0) print at[name] "\tstale\t" v
+  else if (cmp(v, wanted[name]) > 0 && index(core(v), "-") == 0 &&
+    (wants[1] + 0 > 0 || (wants[2] + 0 > 0 && has[2] + 0 == wants[2] + 0))) print at[name] "\thigher\t" v
+}'
+
+# Who uses which version of a wanted package, from each lockfile kind: `id<TAB>name<TAB>version<TAB>
+# range<TAB>holder`. The id tells one dependent from another across two states of the lockfile (a
+# package and its version, or a project file; a Yarn descriptor), the holder is how a sentence names
+# it, and the range is what it asks for where the lockfile says. An old package-lock.json (version 1)
+# gives no rows.
+LF_JQ_NPM_EDGES='
+  def up: if test("/node_modules/") then sub("/node_modules/(?:(?!/node_modules/).)*$"; "") else "" end;
+  def place($p; $at; $d):
+    (if $at == "" then "node_modules/" + $d else $at + "/node_modules/" + $d end) as $c
+    | if $p[$c] != null then $c elif $at == "" then null else place($p; ($at | up); $d) end;
+  ($names | split("\n") | map(select(length > 0)) | map({(.): true}) | add // {}) as $want
+  | (.packages // {}) as $p
+  | $p | to_entries[] | select((.value | type) == "object" and (.value.link | not))
+  | .key as $k | .value as $v
+  | (if $k == "" then "package.json"
+     elif ($k | test("(^|/)node_modules/")) then "\($v.name // ($k | sub("^.*node_modules/"; "")))@\($v.version)"
+     else "\($k)/package.json" end) as $who
+  | [$v.dependencies, $v.devDependencies, $v.optionalDependencies, $v.peerDependencies]
+  | .[] | select(type == "object") | to_entries[] | .key as $d | .value as $range
+  | place($p; $k; $d) as $c | select($c != null)
+  | $p[$c] as $e | (if $e.link == true then $p[$e.resolved // ""] // $e else $e end) as $t
+  | ($t.name // $d) as $name | select($want[$name] == true and ($t.version | type) == "string")
+  | [$who, $name, $t.version, ($range | tostring), $who] | select(all(.[]; test("[\t\n\r]") | not)) | join("\t")'
+
+LF_AWK_PNPM_EDGES='
+function clean(s) { gsub(q, "", s); gsub(a, "", s); sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s); return s }
+function emit(id, name, v, range) {
+  sub(/[(].*$/, "", v); sub(/_.*$/, "", v)
+  if (!(name in want) || v !~ /^[0-9]/) return
+  print id "\t" name "\t" v "\t" range "\t" id
+}
+BEGIN { q = sprintf("%c", 34); a = sprintf("%c", 39) }
+FNR == NR { if ($0 != "") want[$0] = 1; next }
+{ line = $0; if (length(line) > 2000) line = substr(line, 1, 2000) }
+line ~ /^[^ ]/ { section = line; sub(/:.*$/, "", section); id = ""; dep = ""; inside = 0
+  if (section ~ /^(dependencies|devDependencies|optionalDependencies)$/) { id = "package.json"; inside = 1 }
+  next }
+section ~ /^(dependencies|devDependencies|optionalDependencies)$/ {
+  if (line ~ /^  [^ ]/) { dep = clean(substr(line, 3)); sub(/:$/, "", dep); range = "" }
+  else if (line ~ /^    specifier:/) { range = clean(substr(line, 15)) }
+  else if (line ~ /^    version:/) { emit(id, dep, clean(substr(line, 13)), range) }
+  next }
+section == "importers" {
+  if (line ~ /^  [^ ]/) { id = clean(substr(line, 3)); sub(/:$/, "", id); id = (id == ".") ? "package.json" : id "/package.json"; inside = 0 }
+  else if (line ~ /^    [^ ]/) { inside = line ~ /^    (dependencies|devDependencies|optionalDependencies):/ }
+  else if (inside && line ~ /^      [^ ]/) { dep = clean(substr(line, 7)); sub(/:$/, "", dep); range = "" }
+  else if (inside && line ~ /^        specifier:/) { range = clean(substr(line, 19)) }
+  else if (inside && line ~ /^        version:/) { emit(id, dep, clean(substr(line, 17)), range) }
+  next }
+section == "packages" || section == "snapshots" {
+  if (line ~ /^  [^ ]/) { id = clean(substr(line, 3)); sub(/:( [{][}])?$/, "", id); sub(/^\//, "", id); sub(/[(].*$/, "", id); inside = 0 }
+  else if (line ~ /^    [^ ]/) { inside = line ~ /^    (dependencies|optionalDependencies):/ }
+  else if (inside && line ~ /^      [^ ]/) {
+    text = substr(line, 7); at = index(text, ": "); if (!at) next
+    emit(id, clean(substr(text, 1, at - 1)), clean(substr(text, at + 2)), "")
+  }
+}'
+
+# $1 the wanted names, $2 the manifest, $3 the output of LF_AWK_YARN_GRAPH (read twice).
+LF_AWK_YARN_EDGES='
+FILENAME == ARGV[1] { if ($0 != "") want[$0] = 1; next }
+FILENAME == ARGV[2] { split($0, m, "\t"); direct[m[1] "@" m[2]] = 1; direct[m[1] "@npm:" m[2]] = 1; next }
+FILENAME == ARGV[3] {
+  if ($1 == "P") {
+    spec = $3 "@" $4; holders[spec] = holders[spec] (holders[spec] == "" ? "" : " and ") $2
+    spec = $3 "@npm:" $4; holders[spec] = holders[spec] (holders[spec] == "" ? "" : " and ") $2
+  }
+  next }
+$1 == "D" {
+  at = index(substr($2, 2), "@"); if (!at) next
+  name = substr($2, 1, at); range = substr($2, at + 2); sub(/^npm:/, "", range)
+  if (!(name in want)) next
+  holder = ($2 in direct) ? "package.json" : (($2 in holders) ? holders[$2] : "a workspace package.json")
+  print $2 "\t" name "\t" $3 "\t" range "\t" holder
 }'
 
 # Yarn lockfiles of both kinds: `D descriptor version` for every entry, `P parent dependency range`
@@ -2746,6 +2827,38 @@ lockfile_node_versions() {
   awk -F '\t' -v i="$2" -v want="$1" '$1 == i && $2 == want { print $3 }' "$3.versions"
 }
 
+# lockfile_node_edges LOCKFILE OUTFILE: the rows of LF_*_EDGES for the wanted packages. Where the
+# lockfile cannot be read this way there are no rows, and the checks that use them refuse more.
+lockfile_node_edges() {
+  : >"$2"
+  printf '%s\n' "${LF_NAMES[@]}" >"$OUT/names"
+  case "$LF_FLAVOUR" in
+    npm) jq -r --rawfile names "$OUT/names" "$LF_JQ_NPM_EDGES" "$1" >"$2" 2>/dev/null || : >"$2" ;;
+    pnpm) awk "$LF_AWK_PNPM_EDGES" "$OUT/names" "$1" >"$2" ;;
+    yarn | berry)
+      jq -r '[.dependencies, .devDependencies, .optionalDependencies] | .[] | select(type == "object")
+        | to_entries[] | select(.value | type == "string") | "\(.key)\t\(.value)"' "$OUT/manifest-before" >"$OUT/direct"
+      awk "$LF_AWK_YARN_GRAPH" "$1" >"$OUT/yarn-graph-edges"
+      # Read twice, under two names: the first pass learns who asks for what, the second prints.
+      cp "$OUT/yarn-graph-edges" "$OUT/yarn-graph-again"
+      awk -F '\t' "$LF_AWK_YARN_EDGES" "$OUT/names" "$OUT/direct" "$OUT/yarn-graph-edges" "$OUT/yarn-graph-again" >"$2"
+      ;;
+  esac
+}
+
+# lockfile_node_holders INDEX VERSIONS EDGES: who asks for the copies of update INDEX at VERSIONS
+# (space separated), as a sentence's words, at most three.
+lockfile_node_holders() {
+  awk -F '\t' -v name="${LF_NAMES[$1]}" -v versions=" $2 " '
+    $2 == name && index(versions, " " $3 " ") {
+      text = substr($5, 1, 120) ($4 == "" ? "" : " asks for it with " substr($4, 1, 60))
+      if ($4 == "") text = substr($5, 1, 120) " uses " $3
+      if (seen[text]++) next
+      if (++n <= 3) out = out (out == "" ? "" : ", ") text
+    }
+    END { if (n > 3) out = out " and " (n - 3) " more"; print out }' "$3"
+}
+
 # lockfile_node_stale: LF_STALE, the indexes of the updates the lockfile still holds an older copy of.
 LF_STALE=()
 lockfile_node_stale() {
@@ -2802,7 +2915,7 @@ lockfile_node_move() {
 # Berry to each descriptor that resolves to an older copy, Yarn 1 (which keys by path only) to the
 # whole name when the lockfile has no other major of it, else to each package that asks for an old copy.
 lockfile_node_pins() {
-  local i name version major value stale others
+  local i name version major value stale others higher selector
   : >"$OUT/pins.tsv"
   if [ "$LF_FLAVOUR" = yarn ] || [ "$LF_FLAVOUR" = berry ]; then
     awk "$LF_AWK_YARN_GRAPH" "$OUT/lock-now" >"$OUT/yarn-graph"
@@ -2811,20 +2924,25 @@ lockfile_node_pins() {
     name=${LF_NAMES[$i]} version=${LF_VERSIONS[$i]} major=${LF_VERSIONS[$i]%%.*} value=${LF_VERSIONS[$i]}
     stale=$(lockfile_node_versions stale "$i" "$OUT/lock-set" | tr '\n' ' ')
     others=$(lockfile_node_versions others "$i" "$OUT/lock-set")
+    # Where a copy above the version is already there, an override over the whole major would take a
+    # dependent that asks for more than the version back down to it, so it covers older ranges only.
+    higher=$(lockfile_node_versions higher "$i" "$OUT/lock-set")
+    selector="^$major"
+    if [ -n "$higher" ]; then selector=">=$major.0.0 <$version"; fi
     case "$LF_FLAVOUR" in
       npm)
         # npm refuses an override of a dependency of the project unless it says "the same as mine".
-        if lockfile_node_direct "$i"; then value="\$$name"; fi
-        printf '%s\t%s\t%s\t%s\t%s\n' "$name@^$major" "$value" "$name" "$major" "$version" >>"$OUT/pins.tsv"
+        if lockfile_node_direct "$i"; then value="\$$name" selector="^$major"; fi
+        printf '%s\t%s\t%s\t%s\t%s\n' "$name@$selector" "$value" "$name" "$major" "$version" >>"$OUT/pins.tsv"
         ;;
-      pnpm) printf '%s\t%s\t%s\t%s\n' "$name@^$major" "$value" "$name" "$major" >>"$OUT/pins.tsv" ;;
+      pnpm) printf '%s\t%s\t%s\t%s\n' "$name@$selector" "$value" "$name" "$major" >>"$OUT/pins.tsv" ;;
       berry)
         awk -F '\t' -v name="$name" -v stale=" $stale" -v value="$value" -v major="$major" '
           $1 == "D" && index($2, name "@npm:") == 1 && index(stale, " " $3 " ") { print $2 "\t" value "\t" name "\t" major }' \
           "$OUT/yarn-graph" >>"$OUT/pins.tsv"
         ;;
       yarn)
-        if [ -z "$others" ]; then
+        if [ -z "$others$higher" ]; then
           printf '%s\t%s\t%s\t%s\n' "**/$name" "$value" "$name" "$major" >>"$OUT/pins.tsv"
         else
           awk -F '\t' -v name="$name" -v stale=" $stale" -v value="$value" -v major="$major" '
@@ -2856,12 +2974,14 @@ lockfile_node_manifest() {
   esac
   jq "${style[@]}" --argjson path "$table" --slurpfile pins "$OUT/pins.json" --arg exact "$exact" '
     def same($major): type == "string" and (startswith("$") or ((capture("^[^0-9]*(?<m>[0-9]+)") | .m) // "") == $major);
-    reduce $pins[0][] as $pin (.;
-      setpath($path;
-        ((getpath($path) // {})
-         | with_entries(select((((.key == $pin.name) or (.key == "**/" + $pin.name) or (.key | startswith($pin.name + "@")))
-             and (.value | same($pin.major))) | not))
-         | .[$pin.key] = $pin.value))
+    # The project entries for these packages go first, all of them, so that one pin never removes another.
+    setpath($path;
+      ((getpath($path) // {})
+       | with_entries(. as $entry | select(all($pins[0][]; . as $pin
+           | (($entry.key == $pin.name) or ($entry.key == "**/" + $pin.name) or ($entry.key | startswith($pin.name + "@")))
+             and ($entry.value | same($pin.major)) | not)))))
+    | reduce $pins[0][] as $pin (.;
+      setpath($path; ((getpath($path) // {}) | .[$pin.key] = $pin.value))
       | if $exact == "exact" and ($pin.value | startswith("$")) then
           reduce ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies") as $t (.;
             if (.[$t] | type) == "object" and (.[$t] | has($pin.name)) then .[$t][$pin.name] = $pin.version else . end)
@@ -2917,7 +3037,13 @@ lockfile_node_exact() {
     awk "$LF_AWK_YARN_GRAPH" "$OUT/lock-now" >"$OUT/yarn-graph"
     version=${LF_VERSIONS[$i]}
     awk -F '\t' -v name="${LF_NAMES[$i]}" -v want="$version" -v major="${version%%.*}" '
-      $1 == "D" && index($2, name "@npm:") == 1 && $3 != want { split($3, v, "."); if (v[1] == major) print $2 }' \
+      function floor_above(range,   r, f, w, i) {
+        if (!match(range, /[0-9]+([.][0-9]+)?([.][0-9]+)?/)) return 0
+        split(substr(range, RSTART, RLENGTH), f, "."); split(want, w, ".")
+        for (i = 1; i <= 3; i++) if (f[i] + 0 != w[i] + 0) return f[i] + 0 > w[i] + 0
+        return 0
+      }
+      $1 == "D" && index($2, name "@npm:") == 1 && $3 != want { split($3, v, "."); if (v[1] == major && !floor_above(substr($2, length(name) + 6))) print $2 }' \
       "$OUT/yarn-graph" >"$OUT/berry-newer"
     lockfile_node_versions stale "$i" "$OUT/lock-set" >"$OUT/berry-stale"
     while IFS= read -r descriptor; do
@@ -2953,13 +3079,15 @@ lockfile_node_pnpm_output() {
 
 # lockfile_node_moves: the whole sequence. Stops at the first command that does not pass.
 lockfile_node_moves() {
-  local i direct=() moving kept
-  LF_OVERRIDES='[]' LF_NOTE=""
+  local i direct=() moving kept holders
+  LF_OVERRIDES='[]' LF_NOTE="" LF_RESOLVED='[]'
   lockfile_node_stale
   cp "$OUT/lock-set.versions" "$OUT/set-before.versions"
+  cp "$OUT/lock-now" "$OUT/lock-first"
   if [ "${#LF_STALE[@]}" -eq 0 ]; then
     for i in "${!LF_NAMES[@]}"; do
       if ! lockfile_names "${LF_NAMES[$i]}" "${LF_VERSIONS[$i]}" &&
+        [ -z "$(lockfile_node_versions higher "$i" "$OUT/lock-set")" ] &&
         [ -n "$(lockfile_node_versions others "$i" "$OUT/lock-set")" ]; then
         lockfile_failed "the lockfile holds no version of ${LF_NAMES[$i]} below ${LF_VERSIONS[$i]} on major ${LF_VERSIONS[$i]%%.*}, so nothing was changed (a package is never moved to another major)"
       fi
@@ -3006,7 +3134,9 @@ lockfile_node_moves() {
   # Some dependent's range does not allow the version: only an override that stays can move it.
   if [ "$LF_FLAVOUR" = pnpm ] && [ "$LF_PNPM_MAJOR" -ge 11 ]; then
     i=${LF_STALE[0]}
-    lockfile_failed "a dependency of this project asks for a range of ${LF_NAMES[$i]} that does not allow ${LF_VERSIONS[$i]}, and pnpm $LF_PNPM_MAJOR keeps overrides in pnpm-workspace.yaml, which this runner may not change. Add an override there, or update the package that depends on ${LF_NAMES[$i]}"
+    lockfile_node_edges "$OUT/lock-now" "$OUT/edges-now"
+    holders=$(lockfile_node_holders "$i" "$(lockfile_node_versions stale "$i" "$OUT/lock-set" | tr '\n' ' ')" "$OUT/edges-now")
+    lockfile_failed "a dependency of this project asks for a range of ${LF_NAMES[$i]} that does not allow ${LF_VERSIONS[$i]}${holders:+ ($holders)}, and pnpm $LF_PNPM_MAJOR keeps overrides in pnpm-workspace.yaml, which this runner may not change. Add an override there, or update the package that depends on ${LF_NAMES[$i]}"
   fi
   kept=("${LF_STALE[@]}")
   lockfile_node_pins "${kept[@]}"
@@ -3020,22 +3150,71 @@ lockfile_node_moves() {
   LF_NOTE="package.json now overrides $(jq -r '[.[] | "\(.name) to \(.version)"] | join(", ")' <<<"$LF_OVERRIDES"), because a dependency asks for a range that does not allow it; check that it still works."
 }
 
-# lockfile_node_check: no older copy of a requested package is left on its major, and no copy of
-# another major is gone.
+# lockfile_node_moved_dependent INDEX GONE: whether a dependent that used the copy at GONE is still
+# there and now uses another major, in MOVED_WHO and MOVED_TO. A copy that left with the package that
+# used it (one of the updates replaced that package) moved nothing. Answers 0 when one moved, or when
+# the lockfile does not say who used the copy.
+MOVED_WHO="" MOVED_TO=""
+lockfile_node_moved_dependent() {
+  local found
+  MOVED_WHO="" MOVED_TO=""
+  found=$(awk -F '\t' -v name="${LF_NAMES[$1]}" -v gone="$2" '
+    function major(v,   p) { split(v, p, "."); return p[1] + 0 }
+    FNR == NR { if ($2 == name && $3 == gone) { used[$1] = $5 } next }
+    $2 == name && ($1 in used) { after[$1] = after[$1] " " major($3); to[$1] = $3 }
+    END {
+      for (id in used) {
+        known = 1
+        if ((id in after) && index(after[id] " ", " " major(gone) " ") == 0) { print substr(used[id], 1, 120) "\t" to[id]; exit }
+      }
+      if (!known) print "?"
+    }' "$OUT/edges-before" "$OUT/edges-after")
+  [ -n "$found" ] || return 1
+  if [ "$found" != "?" ]; then IFS=$'\t' read -r MOVED_WHO MOVED_TO <<<"$found"; fi
+  return 0
+}
+
+# lockfile_node_check: no older copy of a requested package is left on its major, the version asked
+# for or a higher one on its breaking line is listed (or a replaced dependent took the package off that
+# major), and no dependent of another major now uses a different one. LF_RESOLVED names the packages
+# that did not end exactly at the version asked for, and LF_NOTE says so.
+LF_RESOLVED='[]'
 lockfile_node_check() {
-  local i left gone
+  local i left gone now holders listed sentence
   lockfile_node_index "$OUT/lock-set"
+  lockfile_node_edges "$OUT/lock-first" "$OUT/edges-before"
+  lockfile_node_edges "$OUT/lock-after" "$OUT/edges-after"
+  : >"$OUT/resolved.tsv"
   for i in "${!LF_NAMES[@]}"; do
     if [ "$SECONDS" -ge "$DEADLINE" ]; then lockfile_failed "$LOCKFILE_CLOCK_SENTENCE"; fi
-    left=$(lockfile_node_versions stale "$i" "$OUT/lock-set" | head -n 1)
+    left=$(lockfile_node_versions stale "$i" "$OUT/lock-set" | tr '\n' ' ')
     if [ -n "$left" ]; then
-      lockfile_failed "${LF_NAMES[$i]} is still at $left after the command, below ${LF_VERSIONS[$i]}: something in the project holds it there, such as an override, a resolution or pnpm-workspace.yaml"
+      holders=$(lockfile_node_holders "$i" "$left" "$OUT/edges-after")
+      lockfile_failed "${LF_NAMES[$i]} is still at ${left%% *} after the command, below ${LF_VERSIONS[$i]}${holders:+ ($holders)}: something in the project holds it there, such as an override, a resolution or pnpm-workspace.yaml"
     fi
-    gone=$(comm -23 <(lockfile_node_versions others "$i" "$OUT/set-before") <(lockfile_node_versions others "$i" "$OUT/lock-set") | head -n 1)
-    if [ -n "$gone" ]; then
-      lockfile_failed "moving ${LF_NAMES[$i]} to ${LF_VERSIONS[$i]} would also have moved its copy at $gone, another major, so the result was not used"
+    if ! lockfile_names "${LF_NAMES[$i]}" "${LF_VERSIONS[$i]}"; then
+      now=$(lockfile_node_versions higher "$i" "$OUT/lock-set" | sort -V | tail -n 1)
+      if [ -n "$now" ]; then
+        printf '%s\t%s\t%s\n' "${LF_NAMES[$i]}" "${LF_VERSIONS[$i]}" "$now" >>"$OUT/resolved.tsv"
+      elif [ -n "$(lockfile_node_versions stale "$i" "$OUT/set-before")" ] && [ -z "$(lockfile_node_versions major "$i" "$OUT/lock-set")" ]; then
+        printf '%s\t%s\t\n' "${LF_NAMES[$i]}" "${LF_VERSIONS[$i]}" >>"$OUT/resolved.tsv"
+      else
+        listed=$(awk -v name="${LF_NAMES[$i]}" 'index($0, name "@") == 1 { v = substr($0, length(name) + 2); if (v ~ /^[0-9]/) print v }' "$OUT/lock-set" | sort -V | head -n 8 | tr '\n' ' ')
+        listed=${listed% }
+        sentence="the lockfile does not list ${LF_NAMES[$i]} at ${LF_VERSIONS[$i]} or a higher version on the same line after the command"
+        if [ -n "$listed" ]; then sentence+=": it lists ${listed// /, }, which is another line, and a package is never moved to another one"; else sentence+=": it does not list the package at all"; fi
+        lockfile_failed "$sentence"
+      fi
     fi
+    while IFS= read -r gone; do
+      [ -n "$gone" ] || continue
+      lockfile_node_moved_dependent "$i" "$gone" || continue
+      lockfile_failed "moving ${LF_NAMES[$i]} to ${LF_VERSIONS[$i]} would also have moved its copy at $gone, another major${MOVED_WHO:+ ($MOVED_WHO would use $MOVED_TO instead)}, so the result was not used"
+    done < <(comm -23 <(lockfile_node_versions others "$i" "$OUT/set-before") <(lockfile_node_versions others "$i" "$OUT/lock-set"))
   done
+  LF_RESOLVED=$(jq -Rnc '[inputs | split("\t") | {name: .[0], asked: .[1], version: .[2]}]' "$OUT/resolved.tsv")
+  sentence=$(jq -r '[.[] | if .version == "" then "\(.name) is no longer in the lockfile on the line of \(.asked), because nothing asks for it any more" else "\(.name) is at \(.version), above the \(.asked) asked for and on the same line" end] | join("; ")' <<<"$LF_RESOLVED")
+  if [ -n "$sentence" ]; then LF_NOTE+="${LF_NOTE:+ }$sentence."; fi
 }
 
 lockfile_command_python() {
@@ -3418,9 +3597,11 @@ lockfile_body() {
   printf '%s' "$3" >"$OUT/lockfile-error"
   jq -nc --slurpfile files "$OUT/lockfile-files.json" --arg status "$1" --rawfile excerpt "$OUT/lockfile-excerpt" \
     --rawfile runner_error "$OUT/lockfile-error" --argjson version "$RUNNER_VERSION" --argjson overrides "$LF_OVERRIDES" \
+    --argjson resolved "$LF_RESOLVED" \
     '{schema: 1, status: $status, files: $files[0], excerpt: $excerpt, runner: $version}
      + (if $runner_error == "" then {} else {runner_error: $runner_error} end)
-     + (if $status == "ok" and ($overrides | length) > 0 then {overrides: $overrides} else {} end)' >"$OUT/lockfile-result.json"
+     + (if $status == "ok" and ($overrides | length) > 0 then {overrides: $overrides} else {} end)
+     + (if $status == "ok" and ($resolved | length) > 0 then {resolved: $resolved} else {} end)' >"$OUT/lockfile-result.json"
   gzip -c -n "$OUT/lockfile-result.json" >"$OUT/lockfile-result.json.gz"
 }
 
@@ -3689,7 +3870,9 @@ lockfile_main() {
     124) lockfile_failed "$LOCKFILE_CLOCK_SENTENCE" ;;
     *) lockfile_failed "the lockfile the command left could not be read for the check" ;;
   esac
+  # npm, Yarn and pnpm are judged by lockfile_node_check, which takes a higher version of the same line.
   for i in "${!LF_NAMES[@]}"; do
+    case "$LF_TOOL" in npm | pnpm | yarn) break ;; esac
     if [ "$SECONDS" -ge "$DEADLINE" ]; then lockfile_failed "$LOCKFILE_CLOCK_SENTENCE"; fi
     if ! lockfile_names "${LF_CHECK_NAMES[$i]}" "${LF_CHECK_VERSIONS[$i]}"; then
       lockfile_failed "the lockfile does not list ${LF_NAMES[$i]} at ${LF_VERSIONS[$i]} after the command$(lockfile_constraint_hint)"
@@ -3729,7 +3912,7 @@ lockfile_main() {
   if [ "$lock_changed" = yes ]; then LF_PATHS_OUT+=("$LF_LOCK"); LF_B64_OUT+=("$OUT/lock-after.b64"); fi
   if [ "$manifest_changed" = yes ]; then LF_PATHS_OUT+=("$LF_MANIFEST"); LF_B64_OUT+=("$OUT/manifest-after.b64"); fi
   if [ "${#LF_PATHS_OUT[@]}" -eq 0 ]; then
-    lockfile_report unchanged "the lockfile already lists every package at the version asked for" ""
+    lockfile_report unchanged "the lockfile already lists every package at the version asked for${LF_NOTE:+: $LF_NOTE}" ""
   fi
   if [ -n "$LF_NOTE" ]; then
     # The sentence about the override is kept whole; the tool's output takes what is left.

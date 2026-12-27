@@ -69,8 +69,9 @@ class NpmRegistry:
         self.server.shutdown()
         self.server.server_close()
 
-    def publish(self, name, version, dependencies=None, scripts=None):
-        self.packages.setdefault(name, {})[version] = {"dependencies": dependencies or {}, "scripts": scripts or {}}
+    def publish(self, name, version, dependencies=None, scripts=None, extra=None):
+        """`extra` is more of the manifest, such as peerDependencies."""
+        self.packages.setdefault(name, {})[version] = {"dependencies": dependencies or {}, "scripts": scripts or {}, "extra": extra or {}}
 
     def packument(self, name):
         versions = {}
@@ -78,6 +79,7 @@ class NpmRegistry:
             manifest = {"name": name, "version": version, "dependencies": meta["dependencies"]}
             if meta["scripts"]:
                 manifest["scripts"] = meta["scripts"]
+            manifest.update(meta["extra"])
             data = self._archives.get((name, version))
             if data is None:
                 # Built once, with no time in it: a lockfile records the archive's hash, and a second
