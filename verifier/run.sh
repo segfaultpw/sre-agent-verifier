@@ -2769,6 +2769,13 @@ LF_OVERRIDES='[]'
 LF_NOTE=""
 LF_FLAVOUR=""
 LF_PNPM_MAJOR=0
+# The catalog entries of pnpm-workspace.yaml that were raised, the word that says what kind of
+# failure this is, whether the platform takes pnpm-workspace.yaml back, and that file's path when
+# the run changed it for good.
+LF_CATALOG='[]'
+LF_REASON=""
+LF_ACCEPTS_WORKSPACE=no
+LF_WORKSPACE_KEPT=""
 
 lockfile_command_node() {
   if ! jq -e 'type == "object"' "$OUT/manifest-before" >/dev/null 2>&1; then
@@ -2883,7 +2890,9 @@ lockfile_node_range() {
 lockfile_node_direct() {
   local range first target=${LF_VERSIONS[$1]}
   range=$(lockfile_node_range "${LF_NAMES[$1]}") || return 1
-  case "$range" in npm:* | workspace:* | file:* | link:* | git* | http* | */*) return 1 ;; esac
+  # A catalog entry is not the manifest's to move: the tool would write it into pnpm-workspace.yaml
+  # or replace `catalog:` by a version.
+  case "$range" in catalog:* | npm:* | workspace:* | file:* | link:* | git* | http* | */*) return 1 ;; esac
   first=${range#"${range%%[0-9]*}"}
   first=${first%%[!0-9]*}
   [ -z "$first" ] || [ "$first" = "${target%%.*}" ]
@@ -3030,6 +3039,179 @@ lockfile_node_workspace_restore() {
   fi
 }
 
+# lockfile_node_add_direct BASE OUT: BASE with every package of $OUT/pins.json that no table of it
+# installs as a development dependency at the exact version. pnpm keeps the version it installed by
+# itself for a peer dependency whatever an override says, until the project names the package.
+lockfile_node_add_direct() {
+  local style=(--indent 2) indent
+  indent=$(sed -n '/^[ \t]\+"/{s/".*//;p;q}' "$1")
+  case "$indent" in
+    $'\t'*) style=(--tab) ;;
+    "    ") style=(--indent 4) ;;
+  esac
+  jq "${style[@]}" --slurpfile pins "$OUT/pins.json" '
+    reduce $pins[0][] as $pin (.;
+      if ((.dependencies // {}) | has($pin.name)) or ((.devDependencies // {}) | has($pin.name))
+         or ((.optionalDependencies // {}) | has($pin.name))
+      then . else .devDependencies[$pin.name] = $pin.value end)' "$1" >"$2"
+}
+
+# The catalog entries of pnpm-workspace.yaml for the wanted packages that are a plain version,
+# `~` or `^` range lower than the version asked for on the same breaking line are raised to it, in
+# place, with their operator. Anything written another way is left alone. $1 is pins.tsv; the
+# entries raised go to the file named by LOG as `catalog<TAB>name<TAB>version<TAB>range`.
+LF_AWK_CATALOG='
+function line_of(v,   p) { split(v, p, "."); return (p[1] + 0 > 0) ? "M" (p[1] + 0) : "m" (p[2] + 0) "." ((p[2] + 0 > 0) ? "" : p[3] + 0) }
+function lower(a, b,   x, y, i) {
+  sub(/[+-].*$/, "", a); sub(/[+-].*$/, "", b); split(a, x, "."); split(b, y, ".")
+  for (i = 1; i <= 3; i++) if (x[i] + 0 != y[i] + 0) return x[i] + 0 < y[i] + 0
+  return 0
+}
+function bare(s) { sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s); gsub(q, "", s); gsub(a, "", s); return s }
+BEGIN { q = sprintf("%c", 34); a = sprintf("%c", 39); FS = "\t" }
+FNR == NR { want[$3] = $2; next }
+/^[^ \t#\r]/ {
+  section = ""
+  if ($0 ~ /^catalog:[ \t\r]*(#.*)?$/) section = "catalog"
+  if ($0 ~ /^catalogs:[ \t\r]*(#.*)?$/) section = "catalogs"
+  names = -1; which = "default"; print; next
+}
+section == "" || /^[ \t\r]*(#.*)?$/ { print; next }
+{
+  match($0, /^[ \t]*/); depth = RLENGTH
+  colon = index($0, ":")
+  if (!colon) { print; next }
+  key = bare(substr($0, 1, colon - 1))
+  if (section == "catalogs" && (names < 0 || depth == names)) { names = depth; which = key; print; next }
+  value = substr($0, colon + 1); sub(/[ \t]#.*$/, "", value); value = bare(value)
+  if ((key in want) && value ~ /^[~^]?[0-9]+[.][0-9]+[.][0-9]+$/) {
+    op = substr(value, 1, 1); if (op != "~" && op != "^") op = ""
+    old = substr(value, length(op) + 1)
+    if (line_of(old) == line_of(want[key]) && lower(old, want[key])) {
+      at = index(substr($0, colon + 1), value) + colon
+      $0 = substr($0, 1, at - 1) op want[key] substr($0, at + length(value))
+      printf "%s\t%s\t%s\t%s\n", which, key, want[key], op want[key] >>LOG
+    }
+  }
+  print
+}'
+
+# The permanent overrides of pnpm-workspace.yaml: the entries of pins.tsv written into its
+# `overrides:` block (made when there is none), replacing the project own for the same package on
+# the same major. Exit 3 when the block is written on one line. Read as: pins.tsv, the file, the file.
+LF_AWK_WORKSPACE_OVERRIDES='
+function bare(s) { sub(/^[ \t]+/, "", s); sub(/[ \t\r]+$/, "", s); gsub(q, "", s); gsub(a, "", s); return s }
+function entries(indent,   i) { for (i = 1; i <= count; i++) print indent a key[i] a ": " a value[i] a }
+BEGIN { q = sprintf("%c", 34); a = sprintf("%c", 39); FS = "\t" }
+FILENAME == ARGV[1] { ++count; key[count] = $1; value[count] = $2; name[count] = $3; major[count] = $4; next }
+FILENAME == ARGV[2] {
+  if ($0 ~ /^[^ \t#\r]/) { inside = ($0 ~ /^overrides[ \t]*:/); if (inside && $0 !~ /^overrides[ \t]*:[ \t\r]*([{][ \t]*[}][ \t\r]*)?(#.*)?$/) exit 3 }
+  else if (inside && pad == "" && $0 !~ /^[ \t\r]*(#.*)?$/) { match($0, /^[ \t]*/); pad = substr($0, 1, RLENGTH) }
+  next
+}
+$0 ~ /^[^ \t#\r]/ {
+  inside = ($0 ~ /^overrides[ \t]*:/)
+  if (inside) { seen = 1; print "overrides:"; entries(pad == "" ? "  " : pad); next }
+  print; next
+}
+inside {
+  colon = index($0, ": ")
+  if (colon) {
+    k = bare(substr($0, 1, colon - 1)); v = bare(substr($0, colon + 2)); sub(/^[^0-9]*/, "", v); sub(/[.].*$/, "", v)
+    for (i = 1; i <= count; i++) if ((k == name[i] || index(k, name[i] "@") == 1) && v == major[i]) next
+  }
+  print; next
+}
+{ print }
+END { if (!seen && count) { print ""; print "overrides:"; entries("  ") } }'
+
+# lockfile_node_pinned_round DIRECT: one install with $OUT/pins.json in force (and, with `yes`, the
+# pinned packages named by the project), then one without. The workspace file and the manifest are
+# as they were afterwards. Answers 1 when a command did not pass.
+lockfile_node_pinned_round() {
+  local direct=$1
+  if [ "$LF_FLAVOUR" = pnpm ] && [ "$LF_PNPM_MAJOR" -ge 11 ]; then
+    lockfile_node_workspace_pin || return 1
+    if [ "$direct" = yes ]; then
+      lockfile_node_add_direct "$OUT/manifest-moved" "$OUT/manifest-pinned" &&
+        lockfile_write "$LF_MANIFEST" "$OUT/manifest-pinned" || lockfile_failed "the manifest could not be written, so nothing was run"
+    fi
+    lockfile_node_install || return 1
+    lockfile_node_workspace_restore || lockfile_failed "pnpm-workspace.yaml could not be put back, so the result was not used"
+  else
+    lockfile_node_manifest "$OUT/manifest-moved" exact || lockfile_failed "the manifest could not be written, so nothing was run"
+    if [ "$direct" = yes ]; then
+      cp "$OUT/manifest-pinned" "$OUT/manifest-overridden"
+      lockfile_node_add_direct "$OUT/manifest-overridden" "$OUT/manifest-pinned" &&
+        lockfile_write "$LF_MANIFEST" "$OUT/manifest-pinned" || lockfile_failed "the manifest could not be written, so nothing was run"
+    fi
+    lockfile_node_install || return 1
+  fi
+  lockfile_write "$LF_MANIFEST" "$OUT/manifest-moved" || lockfile_failed "$LOCKFILE_RESTORE_SENTENCE"
+  lockfile_node_install || return 1
+}
+
+# lockfile_node_catalog_held: a project takes one of the old packages from a catalog.
+lockfile_node_catalog_held() {
+  local i
+  lockfile_node_edges "$OUT/lock-now" "$OUT/edges-now"
+  for i in "${LF_STALE[@]}"; do
+    awk -F '\t' -v name="${LF_NAMES[$i]}" '$2 == name && index($4, "catalog:") == 1 { found = 1 } END { exit !found }' "$OUT/edges-now" && return 0
+  done
+  return 1
+}
+
+# lockfile_node_workspace_keep: pnpm, for a platform that takes pnpm-workspace.yaml back. The
+# catalog entries that hold the old version are raised; what pnpm 11 and later still holds old
+# afterwards gets an override there that stays. Sets LF_WORKSPACE_KEPT, LF_CATALOG, LF_OVERRIDES.
+lockfile_node_workspace_keep() {
+  local rc i kept=()
+  LF_WORKSPACE=pnpm-workspace.yaml
+  if [ "$LF_DIR" != . ]; then LF_WORKSPACE=$LF_DIR/pnpm-workspace.yaml; fi
+  : >"$OUT/workspace-original"
+  : >"$OUT/catalog.tsv"
+  if sandbox_op test -e "$LF_WORKSPACE" -o -L "$LF_WORKSPACE"; then
+    lockfile_read "$LF_WORKSPACE" "$OUT/workspace-original" ||
+      lockfile_failed "pnpm-workspace.yaml is not a plain file inside the repository, so nothing was changed"
+  fi
+  LF_WORKSPACE_KEPT=$LF_WORKSPACE
+
+  lockfile_node_pins "${LF_STALE[@]}"
+  awk -v LOG="$OUT/catalog.tsv" "$LF_AWK_CATALOG" "$OUT/pins.tsv" "$OUT/workspace-original" >"$OUT/workspace-kept"
+  if [ -s "$OUT/catalog.tsv" ]; then
+    lockfile_write "$LF_WORKSPACE" "$OUT/workspace-kept" || lockfile_failed "pnpm-workspace.yaml could not be written, so nothing was changed"
+    lockfile_node_pinned_round yes || return 1
+    lockfile_node_stale
+  fi
+
+  # pnpm 10 and earlier keeps what is left in package.json, as without this platform.
+  if [ "${#LF_STALE[@]}" -gt 0 ] && [ "$LF_PNPM_MAJOR" -ge 11 ]; then
+    kept=("${LF_STALE[@]}")
+    lockfile_node_pins "${kept[@]}"
+    # Read twice, under two names: the first pass learns the indentation, the second prints.
+    cp "$OUT/workspace-kept" "$OUT/workspace-catalog"
+    cp "$OUT/workspace-kept" "$OUT/workspace-again"
+    awk "$LF_AWK_WORKSPACE_OVERRIDES" "$OUT/pins.tsv" "$OUT/workspace-catalog" "$OUT/workspace-again" >"$OUT/workspace-kept"
+    rc=$?
+    [ "$rc" -eq 0 ] || lockfile_failed "pnpm-workspace.yaml writes its overrides on one line, which this runner does not edit. Write them as a block, or add the override there yourself"
+    lockfile_write "$LF_WORKSPACE" "$OUT/workspace-kept" || lockfile_failed "pnpm-workspace.yaml could not be written, so nothing was changed"
+    lockfile_node_add_direct "$OUT/manifest-moved" "$OUT/manifest-pinned" &&
+      lockfile_write "$LF_MANIFEST" "$OUT/manifest-pinned" || lockfile_failed "the manifest could not be written, so nothing was run"
+    lockfile_node_install || return 1
+    lockfile_write "$LF_MANIFEST" "$OUT/manifest-moved" || lockfile_failed "$LOCKFILE_RESTORE_SENTENCE"
+    lockfile_node_install || return 1
+    for i in "${kept[@]}"; do printf '%s\t%s\n' "${LF_NAMES[$i]}" "${LF_VERSIONS[$i]}"; done >"$OUT/overrides.tsv"
+    LF_OVERRIDES=$(jq -Rnc '[inputs | split("\t") | {name: .[0], version: .[1]}]' "$OUT/overrides.tsv")
+  fi
+  # Whatever the tool did to the file on the way, what goes back is what was meant.
+  lockfile_write "$LF_WORKSPACE" "$OUT/workspace-kept" || lockfile_failed "pnpm-workspace.yaml could not be written, so nothing was changed"
+  LF_CATALOG=$(jq -Rnc '[inputs | split("\t") | {catalog: .[0], name: .[1], version: .[2], range: .[3]}] | unique' "$OUT/catalog.tsv")
+  LF_NOTE=$(jq -rn --argjson catalog "$LF_CATALOG" --argjson overrides "$LF_OVERRIDES" '
+    [($catalog[] | "pnpm-workspace.yaml now sets the catalog entry of \(.name) to \(.range)"),
+     ($overrides[] | "pnpm-workspace.yaml now overrides \(.name) to \(.version), because a dependency asks for a range that does not allow it")]
+    | if length == 0 then "" else join("; ") + "; check that it still works." end')
+}
+
 # lockfile_node_exact INDEX...: Berry resolves a descriptor it is given back to the newest version of
 # its range, so a descriptor of these packages that ended above the version asked for is set to it
 # (`yarn set resolution`, which writes the lockfile only). It installs, so it does so into
@@ -3089,6 +3271,7 @@ lockfile_node_moves() {
   lockfile_node_stale
   cp "$OUT/lock-set.versions" "$OUT/set-before.versions"
   cp "$OUT/lock-now" "$OUT/lock-first"
+  if [ "${#LF_STALE[@]}" -gt 0 ]; then lockfile_node_private_preflight; fi
   if [ "${#LF_STALE[@]}" -eq 0 ]; then
     for i in "${!LF_NAMES[@]}"; do
       if ! lockfile_names "${LF_NAMES[$i]}" "${LF_VERSIONS[$i]}" &&
@@ -3121,38 +3304,53 @@ lockfile_node_moves() {
 
   moving=("${LF_STALE[@]}")
   lockfile_node_pins "${moving[@]}"
-  if [ "$LF_FLAVOUR" = pnpm ] && [ "$LF_PNPM_MAJOR" -ge 11 ]; then
-    lockfile_node_workspace_pin || return 0
-    lockfile_node_install || return 0
-    lockfile_node_workspace_restore || lockfile_failed "pnpm-workspace.yaml could not be put back, so the result was not used"
-    lockfile_node_install || return 0
-  else
-    lockfile_node_manifest "$OUT/manifest-moved" exact || lockfile_failed "the manifest could not be written, so nothing was run"
-    lockfile_node_install || return 0
-    lockfile_write "$LF_MANIFEST" "$OUT/manifest-moved" || lockfile_failed "$LOCKFILE_RESTORE_SENTENCE"
-    lockfile_node_install || return 0
-    lockfile_node_exact "${moving[@]}" || return 0
-  fi
+  lockfile_node_pinned_round no || return 0
+  lockfile_node_exact "${moving[@]}" || return 0
   lockfile_node_stale
   if [ "${#LF_STALE[@]}" -eq 0 ]; then return 0; fi
+
+  # A peer dependency pnpm installed by itself keeps its version under an override: naming the
+  # package in the project for one install moves it, and pnpm keeps it there afterwards.
+  if [ "$LF_FLAVOUR" = pnpm ]; then
+    lockfile_node_pins "${LF_STALE[@]}"
+    lockfile_node_pinned_round yes || return 0
+    lockfile_node_stale
+    if [ "${#LF_STALE[@]}" -eq 0 ]; then return 0; fi
+  fi
+
+  # A catalog entry that excludes the version, or with pnpm 11 and later any range that does, is
+  # changed in pnpm-workspace.yaml, for a platform that takes that file.
+  if [ "$LF_FLAVOUR" = pnpm ] && [ "$LF_ACCEPTS_WORKSPACE" = yes ] &&
+    { [ "$LF_PNPM_MAJOR" -ge 11 ] || lockfile_node_catalog_held; }; then
+    lockfile_node_workspace_keep || return 0
+    if [ "$LF_PNPM_MAJOR" -ge 11 ]; then return 0; fi
+    lockfile_node_stale
+    if [ "${#LF_STALE[@]}" -eq 0 ]; then return 0; fi
+  fi
 
   # Some dependent's range does not allow the version: only an override that stays can move it.
   if [ "$LF_FLAVOUR" = pnpm ] && [ "$LF_PNPM_MAJOR" -ge 11 ]; then
     i=${LF_STALE[0]}
     lockfile_node_edges "$OUT/lock-now" "$OUT/edges-now"
     holders=$(lockfile_node_holders "$i" "$(lockfile_node_versions stale "$i" "$OUT/lock-set" | tr '\n' ' ')" "$OUT/edges-now")
+    LF_REASON=workspace_file
     lockfile_failed "a dependency of this project asks for a range of ${LF_NAMES[$i]} that does not allow ${LF_VERSIONS[$i]}${holders:+ ($holders)}, and pnpm $LF_PNPM_MAJOR keeps overrides in pnpm-workspace.yaml, which this runner may not change. Add an override there, or update the package that depends on ${LF_NAMES[$i]}"
   fi
   kept=("${LF_STALE[@]}")
   lockfile_node_pins "${kept[@]}"
   lockfile_node_manifest "$OUT/manifest-moved" exact || lockfile_failed "the manifest could not be written, so nothing was run"
+  if [ "$LF_FLAVOUR" = pnpm ]; then
+    cp "$OUT/manifest-pinned" "$OUT/manifest-overridden"
+    lockfile_node_add_direct "$OUT/manifest-overridden" "$OUT/manifest-pinned" &&
+      lockfile_write "$LF_MANIFEST" "$OUT/manifest-pinned" || lockfile_failed "the manifest could not be written, so nothing was run"
+  fi
   lockfile_node_install || return 0
   # The project's own range goes back to what the tool wrote; the lockfile keeps the version.
   lockfile_node_manifest "$OUT/manifest-moved" || lockfile_failed "the manifest could not be written, so nothing was run"
   lockfile_node_install || return 0
   for i in "${kept[@]}"; do printf '%s\t%s\n' "${LF_NAMES[$i]}" "${LF_VERSIONS[$i]}"; done >"$OUT/overrides.tsv"
   LF_OVERRIDES=$(jq -Rnc '[inputs | split("\t") | {name: .[0], version: .[1]}]' "$OUT/overrides.tsv")
-  LF_NOTE="package.json now overrides $(jq -r '[.[] | "\(.name) to \(.version)"] | join(", ")' <<<"$LF_OVERRIDES"), because a dependency asks for a range that does not allow it; check that it still works."
+  LF_NOTE+="${LF_NOTE:+ }package.json now overrides $(jq -r '[.[] | "\(.name) to \(.version)"] | join(", ")' <<<"$LF_OVERRIDES"), because a dependency asks for a range that does not allow it; check that it still works."
 }
 
 # lockfile_node_edges_ready: who used what before and after. Reading it costs a pass over each whole
@@ -3206,6 +3404,8 @@ lockfile_node_check() {
     if [ -n "$left" ]; then
       lockfile_node_edges_ready
       holders=$(lockfile_node_holders "$i" "$left" "$OUT/edges-after")
+      LF_REASON=held_by_dependents
+      if [ "$LF_FLAVOUR" = pnpm ] && [[ "$holders" == *"with catalog:"* ]]; then LF_REASON=workspace_file; fi
       lockfile_failed "${LF_NAMES[$i]} is still at ${left%% *} after the command, below ${LF_VERSIONS[$i]}${holders:+ ($holders)}: something in the project holds it there, such as an override, a resolution or pnpm-workspace.yaml"
     fi
     if ! lockfile_names "${LF_NAMES[$i]}" "${LF_VERSIONS[$i]}"; then
@@ -3219,12 +3419,14 @@ lockfile_node_check() {
         listed=${listed% }
         sentence="the lockfile does not list ${LF_NAMES[$i]} at ${LF_VERSIONS[$i]} or a higher version on the same line after the command"
         if [ -n "$listed" ]; then sentence+=": it lists ${listed// /, }, which is another line, and a package is never moved to another one"; else sentence+=": it does not list the package at all"; fi
+        LF_REASON=held_by_dependents
         lockfile_failed "$sentence"
       fi
     fi
     while IFS= read -r gone; do
       [ -n "$gone" ] || continue
       lockfile_node_moved_dependent "$i" "$gone" || continue
+      LF_REASON=held_by_dependents
       lockfile_failed "moving ${LF_NAMES[$i]} to ${LF_VERSIONS[$i]} would also have moved its copy at $gone, another major${MOVED_WHO:+ ($MOVED_WHO would use $MOVED_TO instead)}, so the result was not used"
     done < <(comm -23 <(lockfile_node_versions others "$i" "$OUT/set-before") <(lockfile_node_versions others "$i" "$OUT/lock-set"))
   done
@@ -3613,11 +3815,13 @@ lockfile_body() {
   printf '%s' "$3" >"$OUT/lockfile-error"
   jq -nc --slurpfile files "$OUT/lockfile-files.json" --arg status "$1" --rawfile excerpt "$OUT/lockfile-excerpt" \
     --rawfile runner_error "$OUT/lockfile-error" --argjson version "$RUNNER_VERSION" --argjson overrides "$LF_OVERRIDES" \
-    --argjson resolved "$LF_RESOLVED" \
+    --argjson resolved "$LF_RESOLVED" --argjson catalog "$LF_CATALOG" --arg reason "$LF_REASON" \
     '{schema: 1, status: $status, files: $files[0], excerpt: $excerpt, runner: $version}
      + (if $runner_error == "" then {} else {runner_error: $runner_error} end)
      + (if $status == "ok" and ($overrides | length) > 0 then {overrides: $overrides} else {} end)
-     + (if $status == "ok" and ($resolved | length) > 0 then {resolved: $resolved} else {} end)' >"$OUT/lockfile-result.json"
+     + (if $status == "ok" and ($resolved | length) > 0 then {resolved: $resolved} else {} end)
+     + (if $status == "ok" and ($catalog | length) > 0 then {catalog: $catalog} else {} end)
+     + (if $status == "failed" and $reason != "" then {reason: $reason} else {} end)' >"$OUT/lockfile-result.json"
   gzip -c -n "$OUT/lockfile-result.json" >"$OUT/lockfile-result.json.gz"
 }
 
@@ -3697,13 +3901,113 @@ lockfile_constraint_hint() {
 
 LOCKFILE_RESTORE_SENTENCE="the manifest could not be put back, so the result was not used"
 
+# The public registries: any other one a project names is private to the sandbox.
+lockfile_public_host() {
+  case "$1" in registry.npmjs.org | registry.yarnpkg.com | registry.npmmirror.com | npm.jsr.io) return 0 ;; esac
+  return 1
+}
+
+# A host of a URL, only characters a host has (and its port), else empty.
+lockfile_url_host() {
+  local host=${1#*://}
+  host=${host%%/*}
+  host=${host##*@}
+  [[ "$host" =~ ^[A-Za-z0-9.-]{1,100}(:[0-9]{1,5})?$ ]] || host=""
+  printf '%s' "$host"
+}
+
+# `need<TAB>scope or *<TAB>host` for each registry an .npmrc names that asks for a credential the
+# repository does not hold: GitHub Packages, or a host with a token taken from the environment.
+LF_AWK_NPMRC='
+function host_of(url) { sub(/^[A-Za-z]+:\/\//, "", url); sub(/^\/\//, "", url); sub(/\/.*$/, "", url); if (index(url, "@")) sub(/^.*@/, "", url); return url }
+/^[ \t]*[#;]/ { next }
+{
+  at = index($0, "=")
+  if (!at) next
+  key = substr($0, 1, at - 1); value = substr($0, at + 1)
+  gsub(/^[ \t]+|[ \t\r]+$/, "", key); gsub(/^[ \t]+|[ \t\r]+$/, "", value); gsub(q, "", value)
+  if (key == "registry") registry["*"] = value
+  else if (key ~ /^@[^:]+:registry$/) registry[substr(key, 1, length(key) - 9)] = value
+  else if (key ~ /^\/\/.*:(_authToken|_auth|_password)$/) {
+    if (value == "" || index(value, "${")) asked[host_of(key)] = 1
+    else held[host_of(key)] = 1
+  }
+}
+END {
+  for (scope in registry) {
+    url = registry[scope]; if (index(url, "${")) continue
+    host = host_of(url)
+    if (host == "" || (host in held) || (url ~ /\/\/[^\/]*:[^\/]*@/)) continue
+    if (host == "npm.pkg.github.com" || (host in asked)) print scope "\t" host
+  }
+}'
+
+# lockfile_node_private_preflight: before the first command of pnpm or Yarn (which fetch a private
+# package to resolve again, where npm does not), a registry the lockfile takes packages from and the
+# sandbox has no credential for ends the run.
+lockfile_node_private_preflight() {
+  local file scope host
+  [ "$LF_FLAVOUR" != npm ] || return 0
+  : >"$OUT/npmrc"
+  for file in .npmrc "$LF_DIR/.npmrc"; do
+    [ "$file" != "./.npmrc" ] || continue
+    if lockfile_read "$file" "$OUT/npmrc-one"; then cat "$OUT/npmrc-one" >>"$OUT/npmrc"; printf '\n' >>"$OUT/npmrc"; fi
+  done
+  while IFS=$'\t' read -r scope host; do
+    [ -n "$(lockfile_url_host "$host")" ] || continue
+    lockfile_public_host "$host" && continue
+    if [ "$scope" != '*' ] && ! grep -qF -- "$scope/" "$OUT/lock-first"; then continue; fi
+    LF_REASON=private_registry
+    lockfile_refuse "this project installs packages from the private registry $host, and the sandbox has no credential for it, so nothing was changed. Update this lockfile with your own runner"
+  done < <(awk -v q='"' "$LF_AWK_NPMRC" "$OUT/npmrc")
+}
+
+# A 401 or 403 from a registry other than the public ones ends the run with a sentence that names
+# the host and nothing else of what the tool said (the log names the private package).
+lockfile_node_private_failure() {
+  local host
+  grep -qE 'E40[13]([^0-9]|$)|FETCH_40[13]|40[13] (Unauthorized|Forbidden)|(Unauthorized|Forbidden) - 40[13]' <<<"$1" || return 0
+  host=$(grep -E '40[13]|Unauthorized|Forbidden|GET ' <<<"$1" | grep -m 1 -oE 'https?://[^/ "]+' | head -n 1)
+  host=$(lockfile_url_host "$host")
+  [ -n "$host" ] || return 0
+  lockfile_public_host "$host" && return 0
+  LF_REASON=private_registry
+  lockfile_failed "the registry $host refused the request (401 or 403), and the sandbox has no credential for it, so nothing was changed. Update this lockfile with your own runner"
+}
+
+# An engine check the project made strict: said as which Node it asks for and which the sandbox runs.
+lockfile_node_engine_failure() {
+  local wanted have sentence
+  grep -qE 'ERR_PNPM_UNSUPPORTED_ENGINE|EBADENGINE' <<<"$1" || return 0
+  wanted=$(sed -nE 's/.*(wanted|Required):[[:space:]]*\{[^}]*"node":"([^"]{1,40})".*/\2/p' <<<"$1" | head -n 1)
+  [ -n "$wanted" ] || wanted=$(sed -nE 's/^[[:space:]]*Expected version:[[:space:]]*(.{1,40})$/\1/p' <<<"$1" | head -n 1)
+  have=$(sed -nE 's/.*(current|Actual):[[:space:]]*\{[^}]*"node":"v?([0-9]+)[.][^"]*".*/\2/p' <<<"$1" | head -n 1)
+  [ -n "$have" ] || have=$(sed -nE 's/^[[:space:]]*Got:[[:space:]]*v?([0-9]+)[.].*/\1/p' <<<"$1" | head -n 1)
+  LF_REASON=engine
+  if [[ "$wanted" =~ ^[0-9A-Za-z\ .^~\<\>=\|*+-]+$ ]] && [ -n "$have" ]; then
+    sentence="this project requires Node $wanted and the sandbox runs Node $have"
+  else
+    sentence="this project or a dependency of it requires an engine version the sandbox does not run"
+  fi
+  lockfile_failed "$sentence, and strict engines are on (engine-strict), so nothing was changed. Turn engine-strict off, or update this lockfile with your own runner"
+}
+
 # A command that ran and failed. The platform shows the start of this text, so the hint comes before
 # the log, and the log is cut (to its tail) to what is left: the report keeps the tail of a longer
 # text, which would cut the start off.
 lockfile_command_failed() {
-  local head output room
+  local head output room line
   head="the command failed (exit $LAST_RC)$(lockfile_constraint_hint): "
   output=$(lockfile_clean "$LAST_EXCERPT")
+  case "$LF_TOOL" in
+    npm | yarn | pnpm)
+      lockfile_node_private_failure "$output"
+      lockfile_node_engine_failure "$output"
+      # The tool's own error, when warnings come before it: the platform shows the start.
+      line=$(grep -m 3 -E 'ERR_PNPM_[A-Z0-9_]+|^npm error |^error |YN0001' <<<"$output" | head -c 300 | tr '\n' ' ')
+      if [ -n "$line" ] && [[ "${output:0:200}" != *"${line:0:40}"* ]]; then head+="$line"$'\n'; fi
+      ;;
+  esac
   room=$((LOCKFILE_EXCERPT_CHARS - ${#head}))
   if [ "${#output}" -gt "$room" ]; then output=${output: -$room}; fi
   lockfile_failed "$head$output"
@@ -3766,6 +4070,7 @@ lockfile_main() {
   LF_LOCK=$(jq -r '.lockfile.lockfile_path' "$BOOTSTRAP_FILE")
   LF_MANIFEST=$(jq -r '.lockfile.manifest_path' "$BOOTSTRAP_FILE")
   rows=$(jq -r '.lockfile.updates[] | [.name, .version] | @tsv' "$BOOTSTRAP_FILE")
+  if jq -e '.lockfile.accepts_workspace_file == true' "$BOOTSTRAP_FILE" >/dev/null 2>&1; then LF_ACCEPTS_WORKSPACE=yes; fi
   # The token has been read; the response that carried it is not kept.
   rm -f "$BOOTSTRAP_FILE"
 
@@ -3842,6 +4147,7 @@ lockfile_main() {
     xy=${entry:0:2}
     path=${entry:3}
     case "$xy" in R? | C?) IFS= read -r -d '' _ ;; esac
+    if [ -n "$LF_WORKSPACE_KEPT" ] && [ "$path" = "$LF_WORKSPACE_KEPT" ]; then continue; fi
     if [ "$xy" = '??' ]; then
       if lockfile_cache "$path"; then continue; fi
     elif [ "$path" = "$LF_LOCK" ] || [ "$path" = "$LF_MANIFEST" ]; then
@@ -3927,6 +4233,16 @@ lockfile_main() {
   LF_PATHS_OUT=() LF_B64_OUT=()
   if [ "$lock_changed" = yes ]; then LF_PATHS_OUT+=("$LF_LOCK"); LF_B64_OUT+=("$OUT/lock-after.b64"); fi
   if [ "$manifest_changed" = yes ]; then LF_PATHS_OUT+=("$LF_MANIFEST"); LF_B64_OUT+=("$OUT/manifest-after.b64"); fi
+  # The third file, only for a platform that asked for it and only when it was changed for good.
+  if [ -n "$LF_WORKSPACE_KEPT" ]; then
+    lockfile_read "$LF_WORKSPACE_KEPT" "$OUT/workspace-after" || lockfile_failed "$LF_WORKSPACE_KEPT could not be read after the command"
+    if ! cmp -s "$OUT/workspace-original" "$OUT/workspace-after"; then
+      lockfile_text_ok "$OUT/workspace-after" || lockfile_failed "$LF_WORKSPACE_KEPT is $LF_PROBLEM, so it was not used"
+      base64 -w0 "$OUT/workspace-after" >"$OUT/workspace-after.b64"
+      LF_PATHS_OUT+=("$LF_WORKSPACE_KEPT")
+      LF_B64_OUT+=("$OUT/workspace-after.b64")
+    fi
+  fi
   if [ "${#LF_PATHS_OUT[@]}" -eq 0 ]; then
     lockfile_report unchanged "the lockfile already lists every package at the version asked for${LF_NOTE:+: $LF_NOTE}" ""
   fi

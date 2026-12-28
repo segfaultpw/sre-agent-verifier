@@ -53,6 +53,9 @@ case "${FAKE_MODE:-edit}" in
   oversize) head -c 16000001 /dev/zero | tr '\0' 'a' >"$here/$FAKE_LOCK_NAME" ;;
   huge) { cat "$FAKE_LOCK_NEW"; head -c 12000000 /dev/urandom | base64 -w0 | head -c 15990000; } >"$here/$FAKE_LOCK_NAME"; head -c 12000000 /dev/urandom | base64 -w0 | head -c 15990000 >"$here/$FAKE_MANIFEST_NAME" ;;
   missing) exit 127 ;;
+  peer) if grep -q devDependencies "$here/package.json"; then cp "$FAKE_LOCK_NEW" "$here/$FAKE_LOCK_NAME"; fi ;;
+  catalog) if grep -q "~1.2.0" "$here/pnpm-workspace.yaml"; then cp "$FAKE_LOCK_NEW" "$here/$FAKE_LOCK_NAME"; fi ;;
+  say) cat "$FAKE_OUTPUT"; exit 1 ;;
 esac
 """
 

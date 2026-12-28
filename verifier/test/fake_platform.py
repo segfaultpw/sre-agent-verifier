@@ -61,10 +61,13 @@ def lockfile_result_problem(body, lockfile):
     if not isinstance(body, dict) or body.get("schema") != 1 or body.get("status") not in ("ok", "failed", "unchanged"):
         return "malformed"
     files = body.get("files", [])
-    if not isinstance(files, list) or len(files) > 2:
-        return "bad_files"
     lockfile = lockfile if isinstance(lockfile, dict) else {}
     expected = [lockfile.get("lockfile_path"), lockfile.get("manifest_path")]
+    # A platform that says it takes pnpm-workspace.yaml takes that one file beside the lockfile too.
+    if lockfile.get("accepts_workspace_file") is True and str(lockfile.get("lockfile_path", "")).endswith("pnpm-lock.yaml"):
+        expected.append(lockfile["lockfile_path"][: -len("pnpm-lock.yaml")] + "pnpm-workspace.yaml")
+    if not isinstance(files, list) or len(files) > len(expected):
+        return "bad_files"
     seen = []
     for entry in files:
         if not isinstance(entry, dict) or not isinstance(entry.get("path"), str) or not isinstance(entry.get("content_base64"), str):

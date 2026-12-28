@@ -494,6 +494,225 @@ class PnpmSeveralUpdatesTest(SeveralUpdates, NodeToolCase):
         self.assertIn("packages/a/package.json asks for it with ~1.0.0", report["excerpt"])
 
 
+class ShapeCase(NodeToolCase):
+    """Projects shaped like the ones the first production runs failed on."""
+
+    lock = "pnpm-lock.yaml"
+
+    def setUp(self):
+        super().setUp()
+        more = {"npm_config_store_dir": str(self.dir / "pnpm-store"), "pnpm_config_store_dir": str(self.dir / "pnpm-store")}
+        self.tool_env.update(more)
+        self.step += ["%s=%s" % (k, v) for k, v in more.items()]
+
+    def write(self, path, content):
+        target = self.origin / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content if isinstance(content, str) else json.dumps(content, indent=2) + "\n")
+
+    def locked(self, argv):
+        self.write(".gitignore", "cache/\nnode_modules/\n")
+        self.tool(argv, self.origin, self.tool_env)
+        self.commit_all("baseline lockfile")
+
+    def asked(self, updates, accepts=None):
+        bootstrap = self.bootstrap(dict(self.fx(self.lock), updates=updates))
+        if accepts is not None:
+            bootstrap["lockfile"]["accepts_workspace_file"] = accepts
+        platform, done = self.run_real(self.fx(self.lock), self.step, bootstrap=bootstrap, timeout=400)
+        self.assertRunnerOk(done)
+        return platform.body("result.json")
+
+    def assertStatus(self, report, status):
+        self.assertEqual(report["status"], status, json.dumps(report)[:2500])
+
+    def versions(self, report, name="leaf"):
+        return sorted(set(re.findall(r"^  /?%s[@/]([0-9.]+)" % name, self.file_of(report, self.lock), re.M)))
+
+    def paths(self, report):
+        return sorted(f["path"] for f in report["files"])
+
+
+@unittest.skipUnless(version_of("pnpm"), "needs pnpm")
+class PnpmShapesTest(ShapeCase):
+    PNPM = ["pnpm", "install", "--lockfile-only", "--ignore-scripts"]
+
+    def setUp(self):
+        super().setUp()
+        self.major = int(version_of("pnpm").split(".")[0])
+
+    def peers(self, holder):
+        """pkga and pkgb ask for leaf as a peer, so pnpm installs it by itself."""
+        self.registry.publish("leaf", "1.0.0")
+        for name in ("pkga", "pkgb"):
+            self.registry.publish(name, "1.0.0", {}, extra={"peerDependencies": {"leaf": "^1.0.0"}})
+        self.write(holder, {"name": "a", "version": "1.0.0", "dependencies": {"pkga": "^1.0.0", "pkgb": "^1.0.0"}})
+
+    def assert_peer_moved(self):
+        self.registry.publish("leaf", "1.2.0")
+        self.registry.publish("leaf", "1.3.0")
+        report = self.asked([("leaf", "1.2.0")])
+        self.assertStatus(report, "ok")
+        self.assertEqual(self.paths(report), [self.lock], "no manifest keeps the temporary dependency")
+        self.assertEqual(self.versions(report), ["1.2.0"])
+        self.assertNotIn("overrides", report)
+
+    def test_a_peer_dependency_pnpm_installed_by_itself_moves(self):
+        self.peers("package.json")
+        self.locked(self.PNPM)
+        self.assert_peer_moved()
+
+    def test_a_peer_dependency_moves_in_a_workspace_too(self):
+        self.peers("packages/a/package.json")
+        self.write("package.json", {"name": "app", "version": "1.0.0"})
+        self.write("pnpm-workspace.yaml", "packages:\n  - packages/*\n")
+        self.locked(self.PNPM)
+        self.assert_peer_moved()
+
+    CATALOG = (
+        "# the workspace\npackages:\n  - packages/*\ncatalog:\n  # pinned for a reason\n  leaf: 1.0.0\n  other: 1.0.0\n"
+        "catalogs:\n  next:\n    leaf: '~1.0.0' # next\n  old:\n    leaf: 0.9.0\n"
+    )
+
+    def catalog(self):
+        for version in ("0.9.0", "1.0.0"):
+            self.registry.publish("leaf", version)
+        self.registry.publish("other", "1.0.0", {"leaf": "^1.0.0"})
+        self.write("package.json", {"name": "app", "version": "1.0.0", "private": True})
+        self.write("pnpm-workspace.yaml", self.CATALOG)
+        self.write("packages/a/package.json", {"name": "a", "version": "1.0.0", "dependencies": {"leaf": "catalog:", "other": "1.0.0"}})
+        self.write("packages/b/package.json", {"name": "b", "version": "1.0.0", "dependencies": {"leaf": "catalog:next"}})
+        self.write("packages/c/package.json", {"name": "c", "version": "1.0.0", "dependencies": {"leaf": "catalog:old"}})
+        self.locked(self.PNPM)
+        self.registry.publish("leaf", "1.2.0")
+
+    def test_a_catalog_entry_is_raised_for_a_platform_that_takes_the_workspace_file(self):
+        self.catalog()
+        report = self.asked([("leaf", "1.2.0")], accepts=True)
+        self.assertStatus(report, "ok")
+        self.assertEqual(self.versions(report), ["0.9.0", "1.2.0"], "the other line stays: %s\n%s" % (self.paths(report), self.file_of(report, self.lock)))
+        self.assertEqual(self.paths(report), sorted([self.lock, "pnpm-workspace.yaml"]))
+        expected = self.CATALOG.replace("  leaf: 1.0.0\n", "  leaf: 1.2.0\n").replace("'~1.0.0'", "'~1.2.0'")
+        self.assertEqual(self.file_of(report, "pnpm-workspace.yaml"), expected)
+        self.assertEqual(
+            report["catalog"],
+            [{"catalog": "default", "name": "leaf", "version": "1.2.0", "range": "1.2.0"}, {"catalog": "next", "name": "leaf", "version": "1.2.0", "range": "~1.2.0"}],
+        )
+        self.assertNotIn("overrides", report)
+        self.assertTrue(report["excerpt"].startswith("pnpm-workspace.yaml now sets the catalog entry of leaf"), report["excerpt"][:300])
+
+    def test_a_catalog_entry_without_that_platform_fails_as_before_with_a_reason(self):
+        self.catalog()
+        report = self.asked([("leaf", "1.2.0")])
+        self.assertStatus(report, "failed")
+        self.assertEqual(report["reason"], "workspace_file")
+        self.assertIn("catalog:", report["excerpt"])
+        self.assertEqual(report["files"], [])
+
+    def test_a_range_that_excludes_the_fix_gets_an_override_in_a_new_workspace_file(self):
+        self.registry.publish("leaf", "1.0.0")
+        self.registry.publish("tight", "1.0.0", {"leaf": "~1.0.0"})
+        self.write("package.json", {"name": "app", "version": "1.0.0", "dependencies": {"tight": "1.0.0"}})
+        self.locked(self.PNPM)
+        self.registry.publish("leaf", "1.2.0")
+        report = self.asked([("leaf", "1.2.0")], accepts=True)
+        self.assertStatus(report, "ok")
+        self.assertEqual(self.versions(report), ["1.2.0"])
+        self.assertEqual(report["overrides"], [{"name": "leaf", "version": "1.2.0"}])
+        if self.major >= 11:
+            self.assertEqual(self.paths(report), sorted([self.lock, "pnpm-workspace.yaml"]))
+            self.assertEqual(self.file_of(report, "pnpm-workspace.yaml"), "\noverrides:\n  'leaf@^1': '1.2.0'\n")
+
+    def engines(self, strict):
+        self.registry.publish("leaf", "1.0.0")
+        self.registry.publish("app-dep", "1.0.0", {"leaf": "^1.0.0"})
+        self.write("package.json", {"name": "app", "version": "1.0.0", "dependencies": {"app-dep": "1.0.0"}, "engines": {"node": "1.x"}})
+        self.locked(self.PNPM)
+        if strict:
+            # pnpm 10 and earlier reads .npmrc, pnpm 11 and later the workspace file.
+            self.write(".npmrc", "engine-strict=true\n")
+            self.write("pnpm-workspace.yaml", "engineStrict: true\n")
+            self.commit_all("strict engines")
+        self.registry.publish("leaf", "1.2.0")
+        return self.asked([("leaf", "1.2.0")])
+
+    def test_an_engine_mismatch_that_only_warns_does_not_fail_the_run(self):
+        self.assertStatus(self.engines(strict=False), "ok")
+
+    def test_strict_engines_say_which_node_the_project_asks_for(self):
+        report = self.engines(strict=True)
+        self.assertStatus(report, "failed")
+        self.assertEqual(report["reason"], "engine")
+        self.assertRegex(report["excerpt"], r"^the command failed|^this project requires Node 1\.x and the sandbox runs Node [0-9]+")
+        self.assertTrue(report["excerpt"].startswith("this project requires Node 1.x and the sandbox runs Node "), report["excerpt"][:300])
+
+    def private(self, auth):
+        """A locked package of a second registry, which then answers 403 as to a client with no credential."""
+        other = NpmRegistry()
+        self.addCleanup(other.stop)
+        other.publish("@example/widget", "1.0.0")
+        host = "127.0.0.1:%d" % other.port
+        self.registry.publish("leaf", "1.0.0")
+        self.registry.publish("app-dep", "1.0.0", {"leaf": "^1.0.0"})
+        self.write("package.json", {"name": "app", "version": "1.0.0", "dependencies": {"app-dep": "1.0.0", "@example/widget": "1.0.0"}})
+        self.write(".npmrc", "@example:registry=http://%s/\n" % host + (auth % host if auth else ""))
+        self.tool_env["EXAMPLE_TOKEN"] = "not-a-real-token"
+        self.locked(self.PNPM)
+        other.refuse = 403
+        del other.hits[:]
+        self.registry.publish("leaf", "1.2.0")
+        report = self.asked([("leaf", "1.2.0")])
+        self.assertStatus(report, "failed")
+        self.assertEqual(report["reason"], "private_registry")
+        self.assertIn(host, report["excerpt"])
+        for private in ("widget", "@example"):
+            self.assertNotIn(private, json.dumps(report))
+        return report, other
+
+    def test_a_private_registry_whose_token_is_not_there_ends_the_run_before_the_command(self):
+        report, other = self.private("//%s/:_authToken=${EXAMPLE_TOKEN}\n")
+        self.assertIn("sandbox has no credential", report["runner_error"])
+        self.assertEqual(other.hits, [], "no command asked the private registry for anything")
+
+    def test_a_refusal_of_a_private_registry_is_said_with_its_host(self):
+        report, _other = self.private("")
+        self.assertIn("refused the request (401 or 403)", report["excerpt"])
+
+
+@unittest.skipUnless(have("npm", "node"), "needs npm")
+class NpmShapesTest(ShapeCase):
+    lock = "package-lock.json"
+    NPM = ["npm", "install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"]
+
+    def test_strict_engines_say_which_node_the_project_asks_for(self):
+        self.registry.publish("leaf", "1.0.0")
+        self.registry.publish("app-dep", "1.0.0", {"leaf": "^1.0.0"})
+        self.write("package.json", {"name": "app", "version": "1.0.0", "dependencies": {"app-dep": "1.0.0"}, "engines": {"node": "1.x"}})
+        self.locked(self.NPM)
+        self.write(".npmrc", "engine-strict=true\n")
+        self.commit_all("strict engines")
+        self.registry.publish("leaf", "1.2.0")
+        report = self.asked([("leaf", "1.2.0")])
+        self.assertStatus(report, "failed")
+        self.assertEqual(report["reason"], "engine", report["excerpt"][:600])
+        self.assertTrue(report["excerpt"].startswith("this project requires Node 1.x and the sandbox runs Node "), report["excerpt"][:300])
+
+    def test_a_locked_private_package_does_not_stop_npm(self):
+        other = NpmRegistry()
+        self.addCleanup(other.stop)
+        other.publish("@example/widget", "1.0.0")
+        host = "127.0.0.1:%d" % other.port
+        self.registry.publish("leaf", "1.0.0")
+        self.registry.publish("app-dep", "1.0.0", {"leaf": "^1.0.0"})
+        self.write("package.json", {"name": "app", "version": "1.0.0", "dependencies": {"app-dep": "1.0.0", "@example/widget": "1.0.0"}})
+        self.write(".npmrc", "@example:registry=http://%s/\n//%s/:_authToken=${EXAMPLE_TOKEN}\n" % (host, host))
+        self.tool_env["EXAMPLE_TOKEN"] = "not-a-real-token"
+        self.locked(self.NPM)
+        other.refuse = 403
+        self.registry.publish("leaf", "1.2.0")
+        self.assertStatus(self.asked([("leaf", "1.2.0")]), "ok")
+
+
 @unittest.skipUnless(have("npm", "node"), "needs npm")
 class NpmTransitiveTest(TransitiveScenarios, NodeToolCase):
     lock = "package-lock.json"

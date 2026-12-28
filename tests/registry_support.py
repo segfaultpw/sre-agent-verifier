@@ -24,12 +24,19 @@ class NpmRegistry:
         self.tarballs = {}
         self._archives = {}
         self.hits = []
+        # Set to a status (403) and every request is refused with it, as a private registry refuses
+        # a client with no credential.
+        self.refuse = None
         outer = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 path = urllib.parse.unquote(self.path.split("?")[0]).lstrip("/")
                 outer.hits.append(path)
+                if outer.refuse:
+                    self.send_response(outer.refuse)
+                    self.end_headers()
+                    return
                 if "/-/" in path:
                     data = outer.tarballs.get(path)
                     if data is None:

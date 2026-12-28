@@ -13,9 +13,13 @@ every image. Standard library only."""
 import base64
 import json
 import os
+import pathlib
+import subprocess
+import tempfile
+import unittest
 
 from lockfile_support import LOCKFILE_PATH, LockfileCase, fixtures, go_mod, go_sum, npm_lock
-from session_support import SESSION_PATH, git, runner_tools
+from session_support import RUNNER as RUN_SCRIPT, SESSION_PATH, git, runner_tools
 
 FIXTURES = fixtures()
 
@@ -881,6 +885,109 @@ class PinSequenceTest(LockfileCase):
     def test_berry_names_the_descriptors_that_hold_the_old_version(self):
         self.moved("yarn-berry")
         self.assertEqual(self.manifest_at("yarn", 1)["resolutions"], {"leaf@npm:^1.0.0": "1.2.0"})
+
+
+class ShapeStubTest(LockfileCase):
+    """The peer dependency step, the workspace file and the failure words, against the stand-ins."""
+
+    def run_pnpm(self, mode="edit", files=(), accepts=None, row="pnpm", output=None, version="12.31.0", after=None, manifest=None):
+        fx = dict(FIXTURES[row])
+        fx["manifest_text"] = manifest if manifest is not None else '{"name": "app"}\n'
+        for name, text in files:
+            (self.origin / name).write_text(text)
+        self.commit_fixture(fx)
+        bootstrap = self.bootstrap(fx)
+        if accepts is not None:
+            bootstrap["lockfile"]["accepts_workspace_file"] = accepts
+        step_env = ["FAKE_PNPM_VERSION=%s" % version]
+        if output is not None:
+            (self.dir / "tool-output").write_text(output)
+            step_env.append("FAKE_OUTPUT=%s" % (self.dir / "tool-output"))
+        platform, done = self.run_lockfile(fx, mode=mode, bootstrap=bootstrap, step_env=step_env, after=after)
+        self.assertRunnerOk(done)
+        return self.report(platform)
+
+    def test_a_package_the_override_does_not_move_is_named_by_the_project_for_one_install(self):
+        report = self.run_pnpm(mode="peer", version="10.26.1")
+        self.assertEqual(report["status"], "ok", json.dumps(report)[:1500])
+        self.assertEqual([f["path"] for f in report["files"]], ["pnpm-lock.yaml"])
+        self.assertEqual(json.loads(self.seen("pnpm-3.manifest"))["devDependencies"], {"leaf": "1.2.0"})
+        self.assertNotIn("devDependencies", json.loads(self.seen("pnpm-4.manifest")))
+
+    WORKSPACE = "# kept\ncatalogs:\n    next:\n        \"leaf\": ~1.0.0 # why\n        other: 1.0.0\n"
+
+    def test_only_the_catalog_entry_changes_in_the_workspace_file(self):
+        report = self.run_pnpm(mode="catalog", files=[("pnpm-workspace.yaml", self.WORKSPACE)], accepts=True)
+        self.assertEqual(report["status"], "ok", json.dumps(report)[:1500])
+        self.assertEqual(sorted(f["path"] for f in report["files"]), ["pnpm-lock.yaml", "pnpm-workspace.yaml"])
+        self.assertEqual(self.file_of(report, "pnpm-workspace.yaml"), self.WORKSPACE.replace("~1.0.0", "~1.2.0"))
+        self.assertEqual(report["catalog"], [{"catalog": "next", "name": "leaf", "version": "1.2.0", "range": "~1.2.0"}])
+
+    def test_the_workspace_file_is_never_sent_to_a_platform_that_did_not_ask(self):
+        report = self.run_pnpm(mode="catalog", files=[("pnpm-workspace.yaml", self.WORKSPACE)])
+        self.assertEqual(report["status"], "failed", json.dumps(report)[:1500])
+        self.assertEqual(report["files"], [])
+        self.assertEqual(report["reason"], "workspace_file")
+
+    def test_a_private_registry_with_no_token_stops_before_any_command(self):
+        npmrc = "registry=https://registry.example.com/npm/\n//registry.example.com/npm/:_authToken=${TOKEN}\n"
+        report = self.run_pnpm(files=[(".npmrc", npmrc)], version="10.26.1")
+        self.assertEqual(report["status"], "failed", json.dumps(report)[:1500])
+        self.assertEqual(report["reason"], "private_registry")
+        self.assertIn("private registry registry.example.com,", report["runner_error"])
+        self.assertEqual(self.calls("pnpm"), [])
+
+    def test_a_committed_token_and_an_unused_scope_are_not_stopped(self):
+        npmrc = "@unused:registry=https://npm.pkg.github.com\nregistry=https://registry.example.com/\n//registry.example.com/:_authToken=abc\n"
+        report = self.run_pnpm(files=[(".npmrc", npmrc)], version="10.26.1")
+        self.assertEqual(report["status"], "ok", json.dumps(report)[:1500])
+
+    def test_a_refusal_names_the_host_and_nothing_the_log_said(self):
+        output = " ERR_PNPM_FETCH_403  GET https://npm.pkg.github.com/@example%2Fwidget: Forbidden - 403\n"
+        report = self.run_pnpm(mode="say", output=output, version="10.26.1")
+        self.assertEqual(report["reason"], "private_registry")
+        self.assertIn("the registry npm.pkg.github.com refused", report["excerpt"])
+        self.assertNotIn("example", json.dumps(report))
+
+    def test_a_refusal_of_the_public_registry_is_not_called_private(self):
+        report = self.run_pnpm(mode="say", output="npm error code E403\nnpm error 403 403 Forbidden - GET https://registry.npmjs.org/leaf\n", version="10.26.1")
+        self.assertNotIn("reason", report)
+        self.assertIn("E403", report["excerpt"])
+
+    def test_the_error_is_put_first_when_warnings_come_before_it(self):
+        output = " WARN  something long\n" * 20 + " ERR_PNPM_PEER_DEP_ISSUES  Unmet peer dependencies\n"
+        report = self.run_pnpm(mode="say", output=output, version="10.26.1")
+        self.assertTrue(report["excerpt"][:120].startswith("the command failed (exit 1):  ERR_PNPM_PEER_DEP_ISSUES"), report["excerpt"][:200])
+
+    def test_an_engine_range_of_strange_characters_is_not_repeated(self):
+        output = 'npm error code EBADENGINE\nnpm error notsup Required: {"node":"$(x)`"}\nnpm error notsup Actual:   {"node":"v24.1.0"}\n'
+        report = self.run_pnpm(mode="say", output=output, version="10.26.1")
+        self.assertEqual(report["reason"], "engine")
+        self.assertNotIn("$(x)", report["excerpt"])
+
+
+class WorkspaceAwkTest(unittest.TestCase):
+    """The two programs that edit pnpm-workspace.yaml, run by themselves."""
+
+    def program(self, name):
+        text = RUN_SCRIPT.read_text()
+        start = text.index("\n%s='" % name) + len(name) + 4
+        return text[start : text.index("'\n", start)]
+
+    def overrides(self, workspace):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / "pins").write_text("leaf@^1\t1.2.0\tleaf\t1\n")
+            (root / "one").write_text(workspace)
+            (root / "two").write_text(workspace)
+            return subprocess.run(["awk", self.program("LF_AWK_WORKSPACE_OVERRIDES"), str(root / "pins"), str(root / "one"), str(root / "two")], capture_output=True, text=True, timeout=30)
+
+    def test_the_projects_own_override_of_that_major_is_replaced_and_the_rest_kept(self):
+        done = self.overrides("packages:\n  - a\noverrides:\n    # why\n    leaf: 1.0.0\n    'leaf@^2': 2.0.0\n    other: 1.0.0\ncatalog:\n  x: 1.0.0\n")
+        self.assertEqual(done.stdout, "packages:\n  - a\noverrides:\n    'leaf@^1': '1.2.0'\n    # why\n    'leaf@^2': 2.0.0\n    other: 1.0.0\ncatalog:\n  x: 1.0.0\n")
+
+    def test_overrides_written_on_one_line_are_refused(self):
+        self.assertEqual(self.overrides("overrides: {leaf: 1.0.0}\n").returncode, 3)
 
 
 class HostedProxyTest(LockfileCase):

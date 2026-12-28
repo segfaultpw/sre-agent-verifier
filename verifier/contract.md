@@ -683,11 +683,16 @@ not match refuses the whole bootstrap (nothing is cleaned, nothing is skipped).
     "ecosystem": "npm",
     "lockfile_path": "web/package-lock.json",
     "manifest_path": "web/package.json",
-    "updates": [{"name": "left-pad", "version": "1.3.0"}]
+    "updates": [{"name": "left-pad", "version": "1.3.0"}],
+    "accepts_workspace_file": true
   },
   "proxy": {"user": "lockfile:<id>", "runner": "<secret>", "setup": "<secret>"}
 }
 ```
+
+`lockfile.accepts_workspace_file` is optional. Only the JSON value `true` says that the platform takes
+`pnpm-workspace.yaml` back as a third file (see "npm, Yarn and pnpm" and the result). Absent or anything
+else, the result holds at most the lockfile and the manifest, as before.
 
 * `mode` is `"lockfile"`. `base_sha`, `result_url` and `setup_done_url` are required, as for a scan.
   `wall_clock_seconds` is optional (600 by default; any number is read down to a whole number and moved to
@@ -731,7 +736,7 @@ What the runner does, in this order:
    log, cut so that the whole stays within the excerpt's 2,000 characters. The hint is first because the
    platform shows the start of the text.
 6. Checks the tree: git's index is rebuilt from `base_sha` (so a flag the tool set on the index, such as
-   `assume-unchanged`, hides nothing) and `git status` must list nothing but the lockfile and the manifest. A
+   `assume-unchanged`, hides nothing) and `git status` must list nothing but the lockfile and the manifest (and the workspace file, when the run changed it as "npm, Yarn and pnpm" says). A
    tracked file that differs is a failure; so is an untracked file that is not ignored by the repository,
    **unless** it sits in a directory the tool is known to fill: `node_modules/`, `.pnpm-store/`,
    `.yarn/cache/`, `.yarn/unplugged/`, `.yarn/install-state.gz` and `.yarn/build-state.yml` (at any depth) for
@@ -739,7 +744,7 @@ What the runner does, in this order:
    ignore rules cover are not listed by git and so are not looked at. **This is a sanity check, not a
    boundary.** The tool runs as the owner of `.git`, so one that rewrites git's own files (its config, its
    attributes, a `.gitignore` that ignores itself, a replaced object) can hide a change from it. What bounds
-   the result is that nothing but the two named files is ever read back and returned, each only as a plain
+   the result is that nothing but the two named files (and that workspace file) is ever read back and returned, each only as a plain
    file inside the tree.
 7. Reads the lockfile and the manifest again as the unprivileged user (a link, or anything that is not a
    plain file inside the tree, is refused, and root never opens a path the repository named), and checks
@@ -781,6 +786,14 @@ package to an exact version by naming it (`npm install` adds it to the project, 
 requested packages the lockfile holds **older on the target's major** (the "old copies"; a copy on another major
 is never a reason to move anything) and then, stopping at the first command that fails:
 
+0. For pnpm and Yarn, when something is old, the `.npmrc` of the repository root and of the lockfile's directory
+   are read. A registry they name that asks for a credential the sandbox has not got ends the run before any
+   command (`runner_error`, `reason` `private_registry`, the registry's host and nothing else): GitHub Packages,
+   or a host whose `_authToken`, `_auth` or `_password` line takes its value from the environment or is empty,
+   and in both cases no line holds a literal value for that host; a `@scope:registry` counts only when the
+   lockfile holds a package of that scope. npm is not stopped: it moves a lockfile without asking about the
+   private packages already in it.
+
 1. A package the manifest names (`dependencies`, `devDependencies`, `optionalDependencies` or
    `peerDependencies`) on the target's major is moved with the tool's own command, and the manifest's range
    follows: `npm install --package-lock-only --ignore-scripts --no-audit --no-fund -- <specs>`,
@@ -803,10 +816,26 @@ is never a reason to move anything) and then, stopping at the first command that
    dependent's range allows the version, the lockfile keeps it and the manifest is unchanged. Berry resolves a
    released descriptor to the newest version of its range, so it is set to the version asked for with
    `yarn set resolution <descriptor> npm:<version>`, unless the descriptor's range starts above it.
+   pnpm keeps the version of a peer dependency it installed by itself whatever an override says, so for what
+   is still old pnpm does the same two installs once more, with the package also named in `devDependencies` at
+   the exact version for the first of them (a package the project already names is left as it is). The same
+   line is written for the install of step 3. None of it stays in the manifest.
 3. A package some dependent's range does not allow is left pinned: **the override or resolution stays in
    `package.json`**, naming exactly that package at that version. The result says so (`overrides`, and the
-   first sentence of `excerpt`). pnpm 11 and later keeps overrides in `pnpm-workspace.yaml`, which the runner
-   may not return, so there the run is `failed` and says that a dependency's range does not allow the version.
+   first sentence of `excerpt`). pnpm 11 and later keeps overrides in `pnpm-workspace.yaml`: without
+   `accepts_workspace_file` the run is `failed` (`reason` `workspace_file`) and says that a dependency's range
+   does not allow the version. A `catalog:` dependency is never moved by step 1.
+
+   **The workspace file** (pnpm, `accepts_workspace_file` true, and only `pnpm-workspace.yaml` in the
+   lockfile's directory). It is changed for good in two cases: with pnpm 11 and later when step 2 left an old
+   copy, and with any pnpm when one of those copies is taken from a catalog (`catalog:`). First, each entry of
+   `catalog` and `catalogs.<name>` for a requested package that is a plain `X.Y.Z`, `~X.Y.Z` or `^X.Y.Z` lower
+   than the version asked for on the same breaking line is raised to it, keeping its operator, quotes and
+   comment; nothing else of the file is touched, and an entry written another way is left. Then the installs of
+   step 2 run again. What pnpm 11 and later still holds old gets an entry in the `overrides:` block of that
+   file (the block is made when there is none, the file too; the project's own entries for that package on
+   that major are replaced; a block written on one line is a `failed`). For pnpm 10 and earlier what is left
+   goes to `package.json` as above. The file is returned only when it differs from the commit.
 4. Afterwards, in place of step 7's "the version asked for": no old copy of a requested package may remain, and
    each requested package is listed at the version asked for **or a higher one on the same breaking line** (the
    major; below 1.0 the minor too; below 0.1 only the exact version), as happens when another package in the
@@ -1043,9 +1072,30 @@ The result, `PUT` once to `result_url` as `Content-Type: application/json` with 
   "runner": 6,
   "runner_error": "only when the runner could not do it",
   "overrides": [{"name": "left-pad", "version": "1.3.0"}],
-  "resolved": [{"name": "vite", "asked": "8.2.5", "version": "8.2.6"}]
+  "resolved": [{"name": "vite", "asked": "8.2.5", "version": "8.2.6"}],
+  "catalog": [{"catalog": "default", "name": "vite", "version": "8.2.5", "range": "~8.2.5"}],
+  "reason": "only on some failed results"
 }
 ```
+
+`catalog` is present only on an `ok` result that changed catalog entries of `pnpm-workspace.yaml`: the catalog's
+name (`default` for `catalog:`), the package, the version asked for and the range now written. With the
+workspace file, `overrides` names the entries added to that file, which may then be returned without
+`package.json`.
+
+`reason` is optional, only on a `failed` result, and a reader may ignore it (the sentence says the same):
+`private_registry` (a registry the sandbox has no credential for), `engine` (strict engines, another Node),
+`workspace_file` (only a change of `pnpm-workspace.yaml` would do it) or `held_by_dependents` (something in the
+project holds the old version). Other failures carry none. For npm, Yarn and pnpm:
+
+* A tool refused with a 401 or 403 by a registry that is not a public one: the excerpt is only "the registry
+  <host> refused the request (401 or 403), and the sandbox has no credential for it, ..." (the log, which names
+  the package, is not sent).
+* `ERR_PNPM_UNSUPPORTED_ENGINE` or `EBADENGINE`: "this project requires Node <range> and the sandbox runs Node
+  <major>, and strict engines are on (engine-strict), ...". An engine mismatch that the tool only warns about
+  does not fail a run.
+* Any other nonzero exit whose error line comes after the first 200 characters of the log has that line put
+  right after "the command failed (exit N): ".
 
 `resolved` is present only on an `ok` result of npm, Yarn or pnpm in which a requested package did not end
 exactly at the version asked for: `version` is the higher version it is at, or `""` when the package no longer
@@ -1056,12 +1106,15 @@ resolution (the packages it names). A reader may ignore it; the `excerpt` begins
 
 `runner` is the number of the runner's version, not the object the other modes send. The platform's reader
 takes `schema` 1, one of the three `status` words and a `files` list of at most two entries whose `path` is
-exactly one of the two paths the bootstrap named, each at most once.
+exactly one of the two paths the bootstrap named, each at most once; a platform that sends
+`accepts_workspace_file` also takes, for a `pnpm-lock.yaml`, `pnpm-workspace.yaml` in the lockfile's directory
+(at most three entries).
 
 * `status` is `ok` (the lockfile names every requested package at its version, or for npm, Yarn and pnpm as step 4
   above allows, and at least one of the two files changed), `unchanged` (it already did and neither file
   changed: `files` is empty) or `failed`.
-* `files` holds **only a file that changed**, at most the lockfile and the manifest, each at its given path,
+* `files` holds **only a file that changed**, at most the lockfile, the manifest and (only as said above) the
+  workspace file, each at its given path,
   each non-empty UTF-8 text with no NUL byte and at most 16,000,000 bytes, base64 without line breaks. **It is
   `[]` unless `status` is `ok`**: a `failed` and an `unchanged` result never carry a file. For Go the two
   files are `go.mod` and `go.sum`.
