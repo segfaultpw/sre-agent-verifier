@@ -320,3 +320,34 @@ class GemIndex(_Static):
         if len(parts) == 2 and parts[0] == "info" and parts[1] in self.gems:
             return "text/plain", self.info(parts[1]).encode()
         return None
+
+
+class ComposerRepo(_Static):
+    """A Composer repository (packages.json and one metadata file per package) with security advisories in
+    that metadata, as Packagist gives them. `publish` adds a version, `advise` flags a range of one."""
+
+    def __init__(self):
+        super().__init__()
+        self.packages = {}
+        self.advisories = {}
+
+    def publish(self, name, version, require=None, replace=None):
+        entry = {"name": name, "version": version, "dist": {"type": "zip", "url": "%s/dist/%s-%s.zip" % (self.url(), name.replace("/", "-"), version)}}
+        if require:
+            entry["require"] = require
+        if replace:
+            entry["replace"] = replace
+        self.packages.setdefault(name, []).append(entry)
+
+    def advise(self, name, affected):
+        self.advisories.setdefault(name, []).append({"advisoryId": "PKSA-%s" % name.replace("/", "-"), "packageName": name, "affectedVersions": affected})
+
+    def route(self, path):
+        if path == "/packages.json":
+            body = {"packages": [], "metadata-url": "/p2/%package%.json", "available-packages": sorted(self.packages), "security-advisories": {"metadata": True}}
+        elif path.startswith("/p2/") and path.endswith(".json") and path[4:-5] in self.packages:
+            name = path[4:-5]
+            body = {"packages": {name: self.packages[name]}, "security-advisories": self.advisories.get(name, [])}
+        else:
+            return None
+        return "application/json", json.dumps(body).encode()

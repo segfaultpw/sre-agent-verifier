@@ -597,7 +597,7 @@ class ToolEnvironmentTest(LockfileCase):
         platform, done = self.run_lockfile(fx, step_env=["COMPOSER_NO_PLUGINS=0"])
         self.assertRunnerOk(done)
         env = self.seen("composer-1.env").splitlines()
-        for line in ("COMPOSER_NO_PLUGINS=1", "COMPOSER_NO_INTERACTION=1", "COMPOSER_NO_AUDIT=1"):
+        for line in ("COMPOSER_NO_PLUGINS=1", "COMPOSER_NO_INTERACTION=1", "COMPOSER_NO_AUDIT=1", "COMPOSER_POLICY_ADVISORIES_BLOCK=0"):
             self.assertIn(line, env)
         argv = self.calls("composer")[0]
         self.assertIn("--no-scripts", argv)
@@ -1291,6 +1291,123 @@ class OtherModesAreUnchangedTest(LockfileCase):
         done = self.run_runner(platform, path=SESSION_PATH)
         self.assertRunnerOk(done)
         self.assertEqual([e["query"] for e in platform.requests("GET", "/bootstrap")], ["runner=7"])
+
+
+
+def composer_packages(*entries):
+    """A composer.lock of (name, version, requires, replaces) entries."""
+    packages = []
+    for name, version, *rest in entries:
+        entry = {"name": name, "version": version}
+        if rest and rest[0]:
+            entry["require"] = rest[0]
+        if len(rest) > 1:
+            entry["replace"] = rest[1]
+        packages.append(entry)
+    return json.dumps({"packages": packages, "packages-dev": []}, indent=4) + "\n"
+
+
+class ComposerTest(LockfileCase):
+    """Composer's retry with every dependency, the manifest's own refusal and the check of what moved."""
+
+    def ran(self, mode="edit", before=None, after=None, manifest=None, output=None):
+        fx = dict(FIXTURES["composer"])
+        if before is not None:
+            fx["before"] = before
+        if after is not None:
+            fx["after"] = after
+        if manifest is not None:
+            fx["manifest_text"] = manifest
+        self.commit_fixture(fx)
+        step_env = []
+        if output is not None:
+            (self.dir / "tool-output").write_text(output)
+            step_env.append("FAKE_OUTPUT=%s" % (self.dir / "tool-output"))
+        platform, done = self.run_lockfile(fx, mode=mode, step_env=step_env)
+        self.assertRunnerOk(done)
+        return self.report(platform)
+
+    def assertHeld(self, report, text):
+        self.assertEqual((report["status"], report.get("reason"), report["files"]), ("failed", "held_by_dependents", []), json.dumps(report)[:800])
+        self.assertIn(text, report["excerpt"])
+        self.assertNotIn("runner_error", report)
+
+    def test_the_hint_of_composer_runs_it_once_more_with_all_dependencies(self):
+        report = self.ran(mode="needs_all")
+        self.assertEqual(report["status"], "ok", json.dumps(report)[:800])
+        first = FIXTURES["composer"]["calls"][0]
+        second = [("--with-all-dependencies" if a == "--with-dependencies" else a) for a in first]
+        second.insert(second.index("--with"), "--minimal-changes")
+        self.assertEqual(self.calls("composer"), [first, second])
+
+    def test_a_second_refusal_is_not_tried_a_third_time_and_says_the_problem_first(self):
+        report = self.ran(mode="stuck")
+        self.assertEqual((report["status"], report["files"]), ("failed", []))
+        self.assertNotIn("reason", report)
+        self.assertEqual(len(self.calls("composer")), 2)
+        self.assertTrue(report["excerpt"].startswith("the command failed (exit 2): - vendor/leaf 1.2.0 requires x/y ^2"), report["excerpt"][:300])
+
+    def test_any_other_failure_is_not_run_again(self):
+        report = self.ran(mode="fail")
+        self.assertEqual(report["status"], "failed")
+        self.assertEqual(len(self.calls("composer")), 1)
+
+    def test_the_manifests_own_constraint_is_said_and_only_for_a_package_that_was_asked_for(self):
+        line = 'The temporary constraint "1.2.0" for "%s" must be a subset of the constraint in your composer.json (%s)\n'
+        report = self.ran(mode="say", output=line % ("vendor/leaf", "1.0.0"))
+        self.assertHeld(report, "composer.json requires vendor/leaf as 1.0.0, which does not allow 1.2.0")
+        self.assertIn("nothing was changed", report["excerpt"])
+        self.assertEqual(len(self.calls("composer")), 1)
+
+    def test_a_constraint_of_strange_characters_is_not_repeated(self):
+        line = 'The temporary constraint "1.2.0" for "vendor/leaf" must be a subset of the constraint in your composer.json (`id` $(x))\n'
+        report = self.ran(mode="say", output=line)
+        self.assertHeld(report, "requires vendor/leaf as a constraint, which")
+        self.assertNotIn("$(x)", report["excerpt"])
+
+    def test_a_refusal_about_another_package_is_an_ordinary_failure(self):
+        line = 'The temporary constraint "1.2.0" for "vendor/else" must be a subset of the constraint in your composer.json (1.0.0)\n'
+        report = self.ran(mode="say", output=line)
+        self.assertNotIn("reason", report)
+
+    def test_a_package_that_ends_lower_refuses_the_result(self):
+        for old, new in (("2.0.0", "1.9.9"), ("v1.0.0", "1.0.0-RC1"), ("1.0.0-beta2", "1.0.0-alpha3"), ("1.0.0.1", "1.0.0"), ("dev-main", "1.0.0")):
+            with self.subTest(old=old, new=new):
+                self.setUp()
+                report = self.ran(
+                    before=composer_packages(("vendor/leaf", "1.0.0"), ("vendor/other", old)),
+                    after=composer_packages(("vendor/leaf", "1.2.0"), ("vendor/other", new)),
+                )
+                self.assertHeld(report, "moving vendor/other from %s down to %s" % (old, new))
+
+    def test_a_package_that_moves_up_or_stays_is_accepted(self):
+        for old, new in (("1.0.0-RC1", "v1.0.0"), ("1.0.0", "1.0.0-p1"), ("1.0.0-beta2", "1.0.0-beta10"), ("1.9.0", "1.10.0"), ("dev-main", "dev-main")):
+            with self.subTest(old=old, new=new):
+                self.setUp()
+                report = self.ran(
+                    before=composer_packages(("vendor/leaf", "1.0.0"), ("vendor/other", old)),
+                    after=composer_packages(("vendor/leaf", "1.2.0"), ("vendor/other", new)),
+                )
+                self.assertEqual(report["status"], "ok", json.dumps(report)[:800])
+
+    def test_a_removed_package_is_accepted_only_when_nothing_unchanged_asked_for_it(self):
+        leaf = ("vendor/leaf", "1.0.0", {"vendor/old": "^1"})
+        report = self.ran(before=composer_packages(leaf, ("vendor/old", "1.0.0")), after=composer_packages(("vendor/leaf", "1.2.0")))
+        self.assertEqual(report["status"], "ok", json.dumps(report)[:800])
+        for keeper, manifest, who in (
+            (("vendor/keep", "1.0.0", {"vendor/old": "^1"}), '{"name": "app"}\n', "vendor/keep"),
+            (("vendor/keep", "1.0.0"), '{"require": {"Vendor/Old": "^1"}}\n', "composer.json"),
+            (("vendor/keep", "1.0.0", {"vendor/virtual": "^1"}), '{"name": "app"}\n', "vendor/keep"),
+        ):
+            with self.subTest(who=who, keeper=keeper):
+                self.setUp()
+                old = ("vendor/old", "1.0.0", None, {"vendor/virtual": "1.0"})
+                report = self.ran(
+                    before=composer_packages(("vendor/leaf", "1.0.0"), keeper, old),
+                    after=composer_packages(("vendor/leaf", "1.2.0"), keeper),
+                    manifest=manifest,
+                )
+                self.assertHeld(report, "removing vendor/old 1.0.0, which %s still asks for" % who)
 
 
 if __name__ == "__main__":

@@ -159,7 +159,7 @@ and that the runner never executes a program the repository could have planted
 (`tests/test_root_path.py`), and scan mode (`tests/test_scan.py`), image mode (`tests/test_image.py`
 against a stand-in for Trivy) and the scanner image's filter and pins (`tests/test_trivy.py`), lockfile mode
 (`tests/test_lockfile.py` against a stand-in for each package manager, `tests/test_lockfile_real_tools.py`
-against the real npm, Yarn 1, pnpm, Go, uv, Poetry, Pipenv, Cargo and Bundler on a local registry, when the
+against the real npm, Yarn 1, pnpm, Go, Composer, uv, Poetry, Pipenv, Cargo and Bundler on a local registry, when the
 host has them, `tests/test_lockfile_kinds.py` for the kinds of version 6 against stand-ins, and
 `tests/test_bootstrap_proxy_user.py` for the proxy user derived from each kind of bootstrap URL), the
 semgrep install (`tests/test_semgrep.py`) and the copy of the platform's shared rule fixtures

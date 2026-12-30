@@ -2532,7 +2532,12 @@ lockfile_env() {
         COREPACK_ENV_FILE=0 NODE_USE_ENV_PROXY=1)
       ;;
     go) MODE_ENV=(GOTOOLCHAIN=local "GOFLAGS=-buildvcs=false -mod=mod" GOWORK=off) ;;
-    composer) MODE_ENV=(COMPOSER_NO_INTERACTION=1 COMPOSER_NO_AUDIT=1 COMPOSER_NO_PLUGINS=1) ;;
+    composer)
+      # Composer 2.10 and later refuses to resolve to a version with a security advisory, which
+      # also refuses a fix whenever another package the update unlocks has only flagged versions
+      # in range. Only that block is off: the malware and cooldown policies stay the project's.
+      MODE_ENV=(COMPOSER_NO_INTERACTION=1 COMPOSER_NO_AUDIT=1 COMPOSER_NO_PLUGINS=1 COMPOSER_POLICY_ADVISORIES_BLOCK=0)
+      ;;
     uv)
       # A project environment of the runner's own: a committed .venv holds a "python" uv would run.
       MODE_ENV=("UV_PYTHON_INSTALL_MIRROR=$LF_PYTHON_MIRROR" "UV_PROJECT_ENVIRONMENT=$SANDBOX_HOME/uv-env"
@@ -2591,12 +2596,7 @@ lockfile_command() {
     mix)
       lockfile_step "${run[@]}" mix deps.update -- "${names[@]}"
       ;;
-    composer)
-      local withs=()
-      for i in "${!LF_NAMES[@]}"; do withs+=(--with "${LF_NAMES[$i]}:${LF_VERSIONS[$i]}"); done
-      lockfile_step "${run[@]}" composer update --no-scripts --no-plugins --no-install --no-interaction \
-        --no-progress --ignore-platform-reqs --with-dependencies "${withs[@]}" -- "${names[@]}"
-      ;;
+    composer) LF_STEPS=(composer-update) ;;
     uv | poetry | pipenv) lockfile_command_python ;;
     cargo) lockfile_command_cargo ;;
     bundler)
@@ -2612,6 +2612,127 @@ lockfile_command() {
       lockfile_step "${run[@]}" "$bundle" lock
       ;;
   esac
+}
+
+# ---------------------------------------------------------------------------
+# Composer. `update --with` moves the named packages and the dependencies the project does not
+# require itself. Where Composer says that is not enough, it is run once more with every dependency
+# of the named packages allowed to move, and only as far as it has to (--minimal-changes). The
+# lockfile is then compared with the one before (lockfile_composer_check).
+# ---------------------------------------------------------------------------
+LF_COMPOSER_ALL=no
+
+# lockfile_composer_exec FLAGS...: `composer update` of the named packages with FLAGS.
+lockfile_composer_exec() {
+  local i withs=()
+  for i in "${!LF_NAMES[@]}"; do withs+=(--with "${LF_NAMES[$i]}:${LF_VERSIONS[$i]}"); done
+  STEP_ARGV=(composer update --no-scripts --no-plugins --no-install --no-interaction --no-progress
+    --ignore-platform-reqs "$@" "${withs[@]}" -- "${LF_NAMES[@]}")
+  if [ "$LF_DIR" != . ]; then STEP_ARGV=(env "--chdir=$LF_DIR" "${STEP_ARGV[@]}"); fi
+  run_step lockfile "" "" no no
+  STEP_ARGV=()
+}
+
+lockfile_composer_update() {
+  lockfile_composer_exec --with-dependencies
+  [ "$LAST_STATUS" = fail ] || return 0
+  grep -qF -- '--with-all-dependencies' <<<"$LAST_EXCERPT" || return 0
+  LF_COMPOSER_ALL=yes
+  lockfile_composer_exec --with-all-dependencies --minimal-changes
+}
+
+# composer.json's own constraint does not allow the version: Composer refuses before it resolves.
+lockfile_composer_pin_failure() {
+  local i line name constraint
+  line=$(grep -m 1 -F 'must be a subset of the constraint in your composer.json' <<<"$1") || return 0
+  for i in "${!LF_NAMES[@]}"; do
+    name=${LF_NAMES[$i]}
+    [[ "$line" == *" for \"$name\" must be a subset "* ]] || continue
+    constraint=${line##*in your composer.json (}
+    constraint=${constraint%)*}
+    constraint=${constraint//||/|}
+    constraint=${constraint//|/ or }
+    # Repository text: said only when it looks like a constraint.
+    [[ "$constraint" =~ ^[0-9A-Za-z.*^~\<\>=!,@\ _-]{1,80}$ ]] || constraint="a constraint"
+    LF_REASON=held_by_dependents
+    lockfile_failed "composer.json requires $name as $constraint, which does not allow ${LF_VERSIONS[$i]}, and a lockfile run never changes composer.json, so nothing was changed. Widen that constraint in composer.json first"
+  done
+}
+
+# Reads composer.json, the old lockfile and the new one. `down` is a package that now has a lower
+# version (or one that cannot be compared), `gone` a removed package that composer.json or an
+# unchanged package still asks for (something else replaced it), `moved` every other change of a
+# package that was not asked for.
+LF_JQ_COMPOSER_MOVES='
+  def packages: [(.packages // [])[], (.["packages-dev"] // [])[]]
+    | map(select((.name | type) == "string" and (.version | type) == "string"))
+    | map({key: (.name | ascii_downcase), value: .}) | from_entries;
+  def key:
+    (capture("^v?(?<n>[0-9]+([.][0-9]+){0,3})([-.]?(?<s>dev|alpha|a|beta|b|rc|patch|pl|p)[.-]?(?<m>[0-9]*))?([+].*)?$"; "i") // null)
+    | if . == null then null else
+        [((.n | split(".") | map(tonumber)) + [0, 0, 0])[0:4],
+         (if .s == null then 4 else {"dev": 0, "alpha": 1, "a": 1, "beta": 2, "b": 2, "rc": 3, "patch": 5, "pl": 5, "p": 5}[.s | ascii_downcase] end),
+         (.m // "" | if . == "" then 0 else tonumber end)]
+      end;
+  def clean: gsub("[^0-9A-Za-z._/+-]"; "?") | .[0:100];
+  . as [$manifest, $old, $new]
+  | ($old | packages) as $a | ($new | packages) as $b
+  | ([$manifest.require, $manifest["require-dev"]] | map(select(type == "object") | keys[]) | map(ascii_downcase)) as $root
+  | ($asked | split("\n")) as $named
+  | $a | to_entries[] | .key as $name | .value as $was | ($b[$name]) as $is
+  | if $is == null then
+      ([$name] + ([$was.replace, $was.provide] | map(select(type == "object") | keys[]))) as $as
+      | [ (if any($as[]; . as $x | $root | index($x)) then "composer.json" else empty end),
+          ($a | to_entries[] | .key as $by | select($by != $name and $b[$by].version == .value.version)
+           | select([.value.require | select(type == "object") | keys[] | ascii_downcase] | any(. as $r | $as | index($r))) | $by) ]
+      | if length > 0 then ["gone", ($name | clean), ($was.version | clean), (.[0] | clean)]
+        else ["moved", ($name | clean), ($was.version | clean), "removed"] end
+    elif $is.version == $was.version then empty
+    else
+      ($was.version | key) as $x | ($is.version | key) as $y
+      | if $x == null or $y == null or $y < $x then ["down", ($name | clean), ($was.version | clean), ($is.version | clean)]
+        elif ($named | index($name)) then empty
+        else ["moved", ($name | clean), ($was.version | clean), ($is.version | clean)] end
+    end
+  | @tsv'
+
+# lockfile_composer_check: a run that lowered or lost a package nobody asked for is not used. After
+# the run with every dependency, the note names what else moved.
+lockfile_composer_check() {
+  local rc kind name old new moved="" count=0
+  printf '%s\n' "${LF_NAMES[@]}" >"$OUT/names"
+  cat "$OUT/manifest-before" "$OUT/lock-before" "$OUT/lock-after" >"$OUT/composer-three"
+  OP_STDIN="$OUT/composer-three" OP_STDOUT="$OUT/composer-moves" sandbox_op jq -rs --arg asked "$(cat "$OUT/names")" "$LF_JQ_COMPOSER_MOVES"
+  rc=$?
+  OP_STDIN=/dev/null
+  OP_STDOUT=/dev/null
+  case "$rc" in
+    0) ;;
+    124) lockfile_failed "$LOCKFILE_CLOCK_SENTENCE" ;;
+    *) lockfile_failed "the lockfile the command left could not be read for the check" ;;
+  esac
+  while IFS=$'\t' read -r kind name old new; do
+    case "$kind" in
+      down)
+        LF_REASON=held_by_dependents
+        lockfile_failed "composer could only do this by moving $name from $old down to $new, so the result was not used and nothing was changed"
+        ;;
+      gone)
+        LF_REASON=held_by_dependents
+        lockfile_failed "composer could only do this by removing $name $old, which $new still asks for, so the result was not used and nothing was changed"
+        ;;
+      moved)
+        count=$((count + 1))
+        if [ "$count" -le 10 ]; then
+          if [ "$new" = removed ]; then moved+="${moved:+, }$name $old removed"; else moved+="${moved:+, }$name $old to $new"; fi
+        fi
+        ;;
+    esac
+  done <"$OUT/composer-moves"
+  if [ "$LF_COMPOSER_ALL" = yes ] && [ -n "$moved" ]; then
+    if [ "$count" -gt 10 ]; then moved+=" and $((count - 10)) more"; fi
+    LF_NOTE="composer had to move other dependencies too (--with-all-dependencies): $moved"
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -4000,6 +4121,12 @@ lockfile_command_failed() {
   head="the command failed (exit $LAST_RC)$(lockfile_constraint_hint): "
   output=$(lockfile_clean "$LAST_EXCERPT")
   case "$LF_TOOL" in
+    composer)
+      lockfile_composer_pin_failure "$output"
+      # What could not be resolved, which the platform would otherwise not see past the log's start.
+      line=$(awk '/^ +Problem 1$/ { inside = 1; next } inside && /^$/ { exit } inside' <<<"$output" | tr -s ' \n' ' ' | head -c 400)
+      if [ -n "$line" ]; then head+="${line# }"$'\n'; fi
+      ;;
     npm | yarn | pnpm)
       lockfile_node_private_failure "$output"
       lockfile_node_engine_failure "$output"
@@ -4021,6 +4148,7 @@ lockfile_run_steps() {
   for step in "${LF_STEPS[@]}"; do
     case "$step" in
       node-moves) lockfile_node_moves ;;
+      composer-update) lockfile_composer_update ;;
       "run "*)
         [ "$LAST_STATUS" = pass ] || continue
         mapfile -d '' -t STEP_ARGV <"$OUT/lf-step-${step#run }"
@@ -4209,7 +4337,10 @@ lockfile_main() {
     fi
   done
 
-  case "$LF_TOOL" in npm | pnpm | yarn) lockfile_node_check ;; esac
+  case "$LF_TOOL" in
+    npm | pnpm | yarn) lockfile_node_check ;;
+    composer) lockfile_composer_check ;;
+  esac
 
   # Only now, so that nothing of the old lockfile can answer for what the tool wrote.
   if ! lockfile_restore_parts; then lockfile_failed "the lockfile the command left could not be read for the check"; fi
