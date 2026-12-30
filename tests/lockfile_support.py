@@ -56,6 +56,8 @@ case "${FAKE_MODE:-edit}" in
   peer) if grep -q devDependencies "$here/package.json"; then cp "$FAKE_LOCK_NEW" "$here/$FAKE_LOCK_NAME"; fi ;;
   catalog) if grep -q "~1.2.0" "$here/pnpm-workspace.yaml"; then cp "$FAKE_LOCK_NEW" "$here/$FAKE_LOCK_NAME"; fi ;;
   say) cat "$FAKE_OUTPUT"; exit 1 ;;
+  needs_all) if grep -qx -- --with-all-dependencies "$FAKE_DIR/$tool-$n.argv"; then cp "$FAKE_LOCK_NEW" "$here/$FAKE_LOCK_NAME"; else printf '  Problem 1\n    - held by the lock file\n\nUse the option --with-all-dependencies (-W) to allow upgrades.\n' >&2; exit 2; fi ;;
+  stuck) printf 'Loading composer repositories\n  Problem 1\n    - vendor/leaf 1.2.0 requires x/y ^2 -> found nothing.\n\nUse the option --with-all-dependencies (-W) to allow upgrades.\n' >&2; exit 2 ;;
 esac
 """
 

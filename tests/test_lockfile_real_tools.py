@@ -2,9 +2,10 @@
 module proxy on loopback (tests/registry_support.py). Each is skipped when the host has not got the tool
 (never failed, whatever VERIFIER_TESTS_REQUIRE_TOOLS says: a runner image carries one version of each, and
 what is pinned here is the runner's argument vector working with a real tool, not that a host has one).
+Composer runs against a local repository that gives security advisories.
 uv, Poetry, Pipenv, Cargo and Bundler (runner version 6) run the same way against a local simple index,
 sparse index and compact index, each with what a repository could plant to have its own code run.
-The other ecosystems (Mix, Composer) and Yarn Berry have no offline form that needs no network or no
+Mix and Yarn Berry have no offline form that needs no network or no
 package of their own, and are proved by the stand-in in tests/test_lockfile.py and, inside the images, by
 verifier/test/contract.sh. Standard library only."""
 
@@ -18,7 +19,7 @@ import tempfile
 import unittest
 
 from lockfile_support import LOCKFILE_PATH, LockfileCase
-from registry_support import CargoIndex, GemIndex, GoProxy, NpmRegistry, PyPIIndex
+from registry_support import CargoIndex, ComposerRepo, GemIndex, GoProxy, NpmRegistry, PyPIIndex
 from session_support import GIT_ENV, git
 
 
@@ -1386,6 +1387,120 @@ class BundlerTest(KindToolCase):
         self.assertEqual(moved[moved.index("\nDEPENDENCIES\n"):].split("\n\n")[0], before[before.index("\nDEPENDENCIES\n"):].split("\n\n")[0])
         self.assertTrue(moved.endswith("\nRUBY VERSION\n   ruby 3.2.2p53\n\nBUNDLED WITH\n   2.4.1\n"), moved[-200:])
         self.assertEqual(list(self.work.glob("**/plugin/index")), [], "no plugin was installed")
+
+
+
+@unittest.skipUnless(have("composer", "php"), "composer and php are not on this host")
+class ComposerToolTest(RealToolCase):
+    def setUp(self):
+        super().setUp()
+        self.repo = ComposerRepo()
+        self.addCleanup(self.repo.stop)
+        self.step = ["COMPOSER_HOME=%s" % (self.dir / "composer-home")]
+
+    def project(self, require):
+        """composer.json with `require`, locked against what is published now."""
+        manifest = {
+            "name": "acme/project",
+            "repositories": [{"type": "composer", "url": self.repo.url()}, {"packagist.org": False}],
+            "require": require,
+            "config": {"secure-http": False},
+        }
+        self.manifest_text = json.dumps(manifest, indent=4) + "\n"
+        (self.origin / "composer.json").write_text(self.manifest_text)
+        self.tool(
+            ["composer", "update", "--no-install", "--no-scripts", "--no-plugins", "--no-interaction"],
+            self.origin,
+            {"HOME": str(self.home), "COMPOSER_HOME": str(self.dir / "fixture-home"), "COMPOSER_POLICY": "0"},
+        )
+        self.commit_all()
+
+    def update(self, name, version):
+        fx = {"eco": "Packagist", "lock": "composer.lock", "manifest": "composer.json", "dir": "", "updates": [(name, version)]}
+        platform, done = self.run_real(fx, self.step)
+        self.assertRunnerOk(done)
+        return self.report(platform)
+
+    def locked(self, report):
+        lock = json.loads(self.file_of(report, "composer.lock"))
+        return {p["name"]: p["version"] for p in lock["packages"]}
+
+    def assertMoved(self, report):
+        self.assertEqual(report["status"], "ok", json.dumps(report)[:2000])
+        self.assertEqual([f["path"] for f in report["files"]], ["composer.lock"], "composer.json is not changed")
+        return self.locked(report)
+
+    def assertHeld(self, report, text):
+        self.assertEqual((report["status"], report.get("reason"), report["files"]), ("failed", "held_by_dependents", []), json.dumps(report)[:2000])
+        self.assertIn(text, report["excerpt"])
+        self.assertNotIn("runner_error", report)
+
+    def test_a_dependency_is_moved_without_the_rest(self):
+        self.repo.publish("acme/app", "1.0.0", {"acme/leaf": "^1.0"})
+        self.repo.publish("acme/leaf", "1.0.0")
+        self.project({"acme/app": "^1.0"})
+        self.repo.publish("acme/leaf", "1.2.0")
+        report = self.update("acme/leaf", "1.2.0")
+        self.assertEqual(self.assertMoved(report), {"acme/app": "1.0.0", "acme/leaf": "1.2.0"})
+        self.assertNotIn("--with-all-dependencies", report["excerpt"])
+
+    def test_a_manifest_that_pins_or_excludes_the_version_is_said_so(self):
+        for constraint, said in (("1.0.0", "as 1.0.0,"), ("~1.0.0", "as ~1.0.0,"), ("^0.9 || ~1.0.0", "as ^0.9  or  ~1.0.0,")):
+            with self.subTest(constraint=constraint):
+                self.setUp()
+                self.repo.publish("acme/leaf", "1.0.0")
+                self.project({"acme/leaf": constraint})
+                self.repo.publish("acme/leaf", "1.2.0")
+                report = self.update("acme/leaf", "1.2.0")
+                self.assertHeld(report, "composer.json requires acme/leaf " + said)
+                self.assertIn("does not allow 1.2.0", report["excerpt"])
+
+    def test_dependencies_the_project_requires_itself_move_when_the_update_needs_them(self):
+        self.repo.publish("acme/app", "1.0.0", {"acme/leaf": "^1.0"})
+        self.repo.publish("acme/leaf", "1.0.0")
+        self.repo.publish("acme/unrelated", "1.0.0")
+        self.project({"acme/app": "^1.0", "acme/leaf": "^1.0", "acme/unrelated": "^1.0"})
+        self.repo.publish("acme/app", "1.1.0", {"acme/leaf": "^1.2"})
+        self.repo.publish("acme/leaf", "1.2.0")
+        self.repo.publish("acme/unrelated", "1.5.0")
+        report = self.update("acme/app", "1.1.0")
+        self.assertEqual(self.assertMoved(report), {"acme/app": "1.1.0", "acme/leaf": "1.2.0", "acme/unrelated": "1.0.0"})
+        self.assertIn("composer had to move other dependencies too (--with-all-dependencies): acme/leaf 1.0.0 to 1.2.0", report["excerpt"])
+
+    def test_a_flagged_package_that_only_has_flagged_versions_does_not_stop_a_fix(self):
+        self.repo.publish("acme/app", "1.0.0", {"acme/dep": "^1.0"})
+        self.repo.publish("acme/dep", "1.0.0")
+        self.repo.publish("acme/other", "1.0.0")
+        self.project({"acme/app": "^1.0", "acme/other": "^1.0"})
+        self.repo.publish("acme/app", "1.1.0", {"acme/dep": "^1.0"})
+        self.repo.advise("acme/dep", ">=1.0.0")
+        self.repo.advise("acme/other", ">=1.0.0")
+        report = self.update("acme/app", "1.1.0")
+        self.assertEqual(self.assertMoved(report)["acme/app"], "1.1.0")
+
+    def test_a_result_that_lowers_another_package_is_not_used(self):
+        self.repo.publish("acme/app", "1.0.0", {"acme/dep": "^1.0"})
+        self.repo.publish("acme/dep", "1.6.0")
+        self.project({"acme/app": "^1.0"})
+        self.repo.publish("acme/dep", "1.4.0")
+        self.repo.publish("acme/app", "1.1.0", {"acme/dep": ">=1.0 <1.5"})
+        self.assertHeld(self.update("acme/app", "1.1.0"), "moving acme/dep from 1.6.0 down to 1.4.0")
+
+    def test_a_dependency_the_new_version_dropped_is_removed(self):
+        self.repo.publish("acme/app", "1.0.0", {"acme/dep": "^1.0"})
+        self.repo.publish("acme/dep", "1.0.0")
+        self.project({"acme/app": "^1.0"})
+        self.repo.publish("acme/app", "1.1.0")
+        self.assertEqual(self.assertMoved(self.update("acme/app", "1.1.0")), {"acme/app": "1.1.0"})
+
+    def test_a_package_something_else_replaced_under_an_unchanged_dependent_is_not_used(self):
+        self.repo.publish("acme/app", "1.0.0", {"acme/dep": "^1.0"})
+        self.repo.publish("acme/dep", "1.0.0")
+        self.repo.publish("acme/keep", "1.0.0", {"acme/dep": "^1.0"})
+        self.project({"acme/app": "^1.0", "acme/keep": "^1.0"})
+        self.repo.publish("acme/app", "1.1.0", {"acme/fork": "^1.0"})
+        self.repo.publish("acme/fork", "1.0.0", replace={"acme/dep": "1.0.0"})
+        self.assertHeld(self.update("acme/app", "1.1.0"), "removing acme/dep 1.0.0, which acme/keep still asks for")
 
 
 if __name__ == "__main__":

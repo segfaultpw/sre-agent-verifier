@@ -772,11 +772,33 @@ each update, and `--` ends the options wherever the tool has it:
 | `pnpm-lock.yaml` | `npm` | a sequence, see below |
 | `go.mod` (with the `go.sum` beside it) | `Go` | `go get -- <name>@v<version>...`, then `go mod tidy` |
 | `mix.lock` | `Hex` | `mix deps.update -- <names>` (the version comes from the manifest's constraint) |
-| `composer.lock` | `Packagist` | `composer update --no-scripts --no-plugins --no-install --no-interaction --no-progress --ignore-platform-reqs --with-dependencies --with <name>:<version>... -- <names>` |
+| `composer.lock` | `Packagist` | `composer update --no-scripts --no-plugins --no-install --no-interaction --no-progress --ignore-platform-reqs --with-dependencies --with <name>:<version>... -- <names>`, and where that is not enough a second one, see "Composer" below |
 
 The Yarn flavour is read from the lockfile as cloned (`__metadata:` is Berry, `# yarn lockfile v1` is Yarn 1;
 anything else is refused). Yarn 1 has no lockfile-only mode and installs into `node_modules/`, which step 6
 allows. When a second command exists (Go) it runs only when the first passed.
+
+#### Composer
+
+`--with` is a temporary constraint: `composer.json` is never changed by a lockfile run. `--with-dependencies`
+moves the dependencies of the named packages except those the project requires itself. When the command fails
+and Composer's own hint names `--with-all-dependencies`, it is run once more with `--with-all-dependencies
+--minimal-changes` instead of `--with-dependencies`: every dependency of the named packages may move, within
+`composer.json`, and only where the lock cannot be kept. An `ok` result of that second run starts its
+`excerpt` with what else moved.
+
+* A version `composer.json` does not allow (`must be a subset of the constraint in your composer.json`) is a
+  `failed` (`reason` `held_by_dependents`) that names the package and the manifest's constraint.
+* A second run that cannot be resolved either is an ordinary `failed`; the excerpt starts with Composer's
+  "Problem 1".
+* After the command, the old and new lockfile are compared (`packages` and `packages-dev` together). A package
+  whose version is now lower, or changed in a way that cannot be compared (a branch such as `dev-main` to
+  anything else), is a `failed` (`held_by_dependents`). So is a removed package that `composer.json` or a
+  package with an unchanged version still requires, by its name or one it replaces or provides (something else
+  took its place). A package the new versions no longer require may be removed, and packages may be added.
+* `COMPOSER_POLICY_ADVISORIES_BLOCK=0` turns off Composer's refusal to resolve to a version with a security
+  advisory: a package the update unlocks whose versions in range are all flagged would otherwise stop the
+  fix. The project's malware, abandoned and cooldown policies stay as they are.
 
 #### npm, Yarn and pnpm
 
@@ -1046,7 +1068,7 @@ Yarn 1 in the repository are not run) and `YARN_ENABLE_IMMUTABLE_INSTALLS=false`
 `npm_config_frozen_lockfile=false` for pnpm,
 `GOTOOLCHAIN=local` (a `go.mod` that needs a newer Go fails instead of downloading one), `GOWORK=off` and
 `GOFLAGS=-buildvcs=false -mod=mod` for Go, and `COMPOSER_NO_PLUGINS=1`, `COMPOSER_NO_INTERACTION=1` and
-`COMPOSER_NO_AUDIT=1` for Composer. An environment variable outranks a project's own `.npmrc` or
+`COMPOSER_NO_AUDIT=1` and `COMPOSER_POLICY_ADVISORIES_BLOCK=0` for Composer. An environment variable outranks a project's own `.npmrc` or
 `.yarnrc.yml`.
 
 **Which of the version 5 tools can still run the repository's code, said plainly.** Mix and Composer read the
@@ -1086,7 +1108,8 @@ workspace file, `overrides` names the entries added to that file, which may then
 `reason` is optional, only on a `failed` result, and a reader may ignore it (the sentence says the same):
 `private_registry` (a registry the sandbox has no credential for), `engine` (strict engines, another Node),
 `workspace_file` (only a change of `pnpm-workspace.yaml` would do it) or `held_by_dependents` (something in the
-project holds the old version). Other failures carry none. For npm, Yarn and pnpm:
+project holds the old version: for Composer also a `composer.json` constraint that does not allow the version,
+and a result that would lower or lose another package). Other failures carry none. For npm, Yarn and pnpm:
 
 * A tool refused with a 401 or 403 by a registry that is not a public one: the excerpt is only "the registry
   <host> refused the request (401 or 403), and the sandbox has no credential for it, ..." (the log, which names
@@ -1398,8 +1421,8 @@ hostile package names and versions and runs a lockfile run that finds the packag
 image, as root with the real uid separation; `tests/test_lockfile.py` drives the runner against a stand-in
 for each package manager (the exact argument vector of every row of the table, the pattern of every name and
 version, what the tool is and is not given, the tree check, the version check, the bounds, the result), and
-`tests/test_lockfile_real_tools.py` runs the real npm, Yarn 1, pnpm and Go against a local registry or module
-proxy when the host has them. Mix, Composer and Yarn Berry are tested with the stand-in only. The kinds of version 6 are driven against
+`tests/test_lockfile_real_tools.py` runs the real npm, Yarn 1, pnpm, Go and Composer against a local registry,
+repository or module proxy when the host has them. Mix and Yarn Berry are tested with the stand-in only. The kinds of version 6 are driven against
 stand-ins in `tests/test_lockfile_kinds.py` and against the real tools and local registries in
 `tests/test_lockfile_real_tools.py` when the host has them; `verifier/test/contract.sh` starts each of them
 inside its image with a proxy that leads nowhere.
